@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCT = ROOT / 'build/Build/Products/Release/OhMyShot.app'
+PRODUCT = ROOT / 'build/Build/Products/Release/azScreenshot.app'
 MODULE_FILES = ('.swiftmodule', '.swiftdoc', '.swiftsourceinfo', '.swiftinterface', '.abi.json', '.modulemap')
 
 

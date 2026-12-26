@@ -19,7 +19,7 @@ swift test --package-path Packages/OhMyShotKit "$@"
 # Reuse the app's actual archive when available. Swift Build would otherwise
 # compile a second, unused Metal bundle for the test runner.
 if [ -z "${OMS_TEST_METALLIB:-}" ]; then
-  for app in "build/Build/Products/Release/OhMyShot.app" "build/Build/Products/Debug/OhMyShot Dev.app"; do
+  for app in "build/Build/Products/Release/azScreenshot.app" "build/Build/Products/Debug/OhMyShot Dev.app"; do
     archive="$PWD/$app/Contents/Resources/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib.lzma"
     if [ -s "$archive" ]; then
       export OMS_TEST_METALLIB="$archive"

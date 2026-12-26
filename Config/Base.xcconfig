@@ -1,6 +1,6 @@
 // Settings shared by every configuration of the OhMyShot app target.
 
-PRODUCT_NAME = OhMyShot
+PRODUCT_NAME = azScreenshot
 PRODUCT_MODULE_NAME = OhMyShot
 OMS_BUNDLE_ID_PREFIX = io.github.fzlzjerry
 PRODUCT_BUNDLE_IDENTIFIER = $(OMS_BUNDLE_ID_PREFIX).ohmyshot

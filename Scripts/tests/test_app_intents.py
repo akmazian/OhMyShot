@@ -6,7 +6,7 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-APP = ROOT / 'build/Build/Products/Release/OhMyShot.app'
+APP = ROOT / 'build/Build/Products/Release/azScreenshot.app'
 
 
 class AppIntentTests(unittest.TestCase):
