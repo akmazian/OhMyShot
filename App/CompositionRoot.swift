@@ -22,7 +22,8 @@ final class CompositionRoot {
     var captureOutputProfiles: [UUID: ScreenshotFiles.OutputProfile] = [:]
     var originatingPins: [UUID: UUID] = [:]
     var openingShareBatches: Set<UUID> = []
-    private(set) lazy var usageTelemetry = UsageTelemetry.production(settings: settings)
+    /// Always nil: this copy never collects or sends usage data.
+    let usageTelemetry: UsageTelemetry? = nil
     let permissions = PermissionCenter()
     let displays = DisplayTopology()
     let history = HistoryStore.standard()
@@ -458,10 +459,6 @@ final class CompositionRoot {
     }
 
     private func configureLaunchEnvironment() {
-        settings.onUsageDataChange = { [weak usageTelemetry] enabled in
-            usageTelemetry?.setEnabled(enabled)
-        }
-        usageTelemetry?.setEnabled(settings.sendsUsageData)
         settings.onMCPEnabledChange = { [weak self] enabled in
             self?.syncMCPBridge(enabled: enabled)
         }

@@ -31,6 +31,12 @@ struct SettingsSearchTests {
         #expect(SettingsTab.general.row(matching: "nothing like this") == nil)
     }
 
+    /// This copy never sends usage data, so Settings has no switch for it.
+    @Test(arguments: ["Usage Data", "Send optional usage data", "telemetry"])
+    func usageDataIsNotInSettings(words: String) {
+        #expect(SettingsTab.found(words).isEmpty)
+    }
+
     /// A pane whose title a search finds comes before one that only has the words in a row, so Return opens it.
     @Test func aPaneNamedByTheSearchComesFirst() {
         let found = SettingsTab.found("text").map(\.tab)
