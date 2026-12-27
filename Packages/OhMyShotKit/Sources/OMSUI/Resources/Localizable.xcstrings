@@ -25100,6 +25100,12 @@
     },
     "If OhMyShot is already enabled in System Settings after an update, select it there, click − to remove it, then add it again and relaunch." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "If azScreenshot is already enabled in System Settings after an update, select it there, click − to remove it, then add it again and relaunch."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -25524,7 +25530,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "In System Settings, turn on OhMyShot under Screen & System Audio Recording."
+            "value" : "In System Settings, turn on azScreenshot under Screen & System Audio Recording."
           }
         },
         "es" : {
@@ -30055,6 +30061,12 @@
     },
     "Microphone access is off, so this recording has no microphone sound. Turn on OhMyShot in System Settings › Privacy & Security › Microphone." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off, so this recording has no microphone sound. Turn on azScreenshot in System Settings › Privacy & Security › Microphone."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -40038,7 +40050,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Relaunch OhMyShot"
+            "value" : "Relaunch azScreenshot"
           }
         },
         "es" : {
@@ -57695,7 +57707,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Turn on OhMyShot under Screen & System Audio Recording."
+            "value" : "Turn on azScreenshot under Screen & System Audio Recording."
           }
         },
         "es" : {
@@ -57733,6 +57745,12 @@
     "Turn on OhMyShot, then relaunch." : {
       "extractionState" : "stale",
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turn on azScreenshot, then relaunch."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",

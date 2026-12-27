@@ -1715,6 +1715,12 @@
     },
     "Camera access is off. Turn on OhMyShot in System Settings › Privacy & Security › Camera." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera access is off. Turn on azScreenshot in System Settings › Privacy & Security › Camera."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -1749,6 +1755,12 @@
     },
     "Camera access is off. Turn on OhMyShot in System Settings, Privacy and Security, Camera." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Camera access is off. Turn on azScreenshot in System Settings, Privacy and Security, Camera."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -5952,6 +5964,12 @@
     },
     "Input Monitoring is off. Turn on OhMyShot in System Settings › Privacy & Security › Input Monitoring." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Input Monitoring is off. Turn on azScreenshot in System Settings › Privacy & Security › Input Monitoring."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -5986,6 +6004,12 @@
     },
     "Input Monitoring is off. Turn on OhMyShot in System Settings, Privacy and Security, Input Monitoring." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Input Monitoring is off. Turn on azScreenshot in System Settings, Privacy and Security, Input Monitoring."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -6632,6 +6656,12 @@
     },
     "Microphone access is off, so the recording would have no microphone sound. Turn on OhMyShot in System Settings › Privacy & Security › Microphone." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off, so the recording would have no microphone sound. Turn on azScreenshot in System Settings › Privacy & Security › Microphone."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -6666,6 +6696,12 @@
     },
     "Microphone access is off, so the recording would have no microphone sound. Turn on OhMyShot in System Settings, Privacy and Security, Microphone." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off, so the recording would have no microphone sound. Turn on azScreenshot in System Settings, Privacy and Security, Microphone."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",

@@ -114,13 +114,11 @@ struct BundleDeclarationTests {
         #expect(debug["CODE_SIGN_ENTITLEMENTS"] == release["CODE_SIGN_ENTITLEMENTS"])
     }
 
-    /// Only release builds have Sparkle's feed: a Debug app that looked would offer to replace itself with a release.
-    /// The feed is https (UpdateController takes nothing else), and "//" in an xcconfig would start a comment.
-    @Test func onlyReleaseBuildsLookForUpdates() throws {
+    /// No build of this fork has Sparkle's feed: one that looked would offer to replace itself with the unmodified app.
+    @Test func noBuildLooksForUpdates() throws {
         #expect(try plist("Info.plist")["SUFeedURL"] as? String == "$(OMS_UPDATE_FEED_URL)")
         #expect(try buildSettings("Debug.xcconfig")["OMS_UPDATE_FEED_URL"] == "")
-        let feed = try #require(try buildSettings("Release.xcconfig")["OMS_UPDATE_FEED_URL"])
-        #expect(feed == "https://www.ohmyshot.org/updates/appcast")
+        #expect(try buildSettings("Release.xcconfig")["OMS_UPDATE_FEED_URL"] == "")
     }
 
     /// Sparkle's own timer stays off (the app schedules its looks), nothing is downloaded before the person says so (as

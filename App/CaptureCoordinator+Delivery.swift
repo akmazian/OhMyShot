@@ -302,7 +302,7 @@ extension CaptureCoordinator {
             await files.copy(pending.picture, png: pending.png, name: "OhMyShot", scale: pending.scale, withFile: false, profile: plan.profile)
         }
         NSSound.beep()
-        if let openNotKeptInEditor, plan.opensEditor || marks?.isEmpty == false || progress.document != nil {
+        if let openNotKeptInEditor {
             let marked = progress.document.flatMap { try? JSONDecoder().decode(AnnotationDocument.self, from: $0) } ?? marks
             openNotKeptInEditor(frame.image, marked, scale, name, progress.added) { [png = progress.png] document, rendered, image in
                 let editable: HistoryStore.EditablePicture?

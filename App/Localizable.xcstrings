@@ -6793,6 +6793,12 @@
     },
     "Microphone access is off, so there is no sound to record. Turn on OhMyShot in System Settings › Privacy & Security › Microphone." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off, so there is no sound to record. Turn on azScreenshot in System Settings › Privacy & Security › Microphone."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -6827,6 +6833,12 @@
     },
     "Microphone access is off, so there is no sound to record. Turn on OhMyShot in System Settings, Privacy and Security, Microphone." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Microphone access is off, so there is no sound to record. Turn on azScreenshot in System Settings, Privacy and Security, Microphone."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
@@ -7880,6 +7892,12 @@
     },
     "OhMyShot needs Screen Recording permission. Turn it on in System Settings › Privacy & Security, then try again." : {
       "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "azScreenshot needs Screen Recording permission. Turn it on in System Settings › Privacy & Security, then try again."
+          }
+        },
         "es" : {
           "stringUnit" : {
             "state" : "translated",

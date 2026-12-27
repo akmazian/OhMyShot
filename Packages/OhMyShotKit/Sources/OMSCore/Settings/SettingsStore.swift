@@ -958,7 +958,7 @@ public final class SettingsStore {
             .menuBarHiddenSections: [String](),
             .playSounds: true,
             .settingsWindowUsesGlass: false,
-            .sendsUsageData: true,
+            .sendsUsageData: false,
             .checksForUpdates: true,
             .automationEnabled: true,
             .mcpEnabled: false,
