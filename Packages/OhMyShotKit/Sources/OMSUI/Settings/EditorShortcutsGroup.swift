@@ -3,43 +3,28 @@ import OMSCore
 import SwiftUI
 
 /// Settings › Shortcuts › Annotation Editor: the keys that pick the annotation editor's tools and do its editing
-/// actions, in place and in its window, a recorder for each as the pane's other groups have. A key given to one is
-/// taken from any other that had it, and one the editor keeps for itself is refused with what the editor does with it,
-/// each said under its row for a moment. Restore Defaults gives every one its own key back.
+/// actions, in place and in its window. Confirm before taking another action's key and explain a reserved key
+/// under its row. Restore Defaults gives every action its own key back.
 struct EditorShortcutsGroup: View {
     let shortcuts: EditorShortcuts
-    @Environment(SettingsSearchTarget.self) private var searchTarget: SettingsSearchTarget?
-    @State private var notice: (action: EditorShortcut, message: String)?
-    @State private var noticeTask: Task<Void, Never>?
+    var hasInPlaceBackground = false
+    @State private var pendingChange: PendingChange?
+    @State private var notice: ShortcutNotice<EditorShortcut>?
 
     static var title: String { String(localized: "Annotation Editor", bundle: .module) }
 
     var body: some View {
         let title = Self.title
-        GridRow {
-            HStack(spacing: 6) {
-                Text(verbatim: title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(searchTarget?.lit == title ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                    .accessibilityAddTraits(.isHeader)
-                    .id(title)
-                Spacer()
-                GroupHelp([
-                    HelpTopic(
-                        title,
-                        Text("The keys of the annotation editor, in place and in its window. A key works on its own, as the tools’ letters do, or with ⌘ or ⌃. Given to an action, Space does it when you let go of it; held while you drag, it still moves around the picture, or in place the selection. Return, Escape, Tab, Delete, the arrow keys, 1 to 9, Q, and the editor’s other ⌘ keys keep what they do.", bundle: .module)
-                    ),
-                    HelpTopic(
-                        EditorShortcut.copy.title,
-                        Text("In the editor’s window, copies the picture without closing it; Return copies and closes. In place, copies and finishes, as Return does.", bundle: .module)
-                    ),
-                ])
-            }
-            .gridCellColumns(2)
-            .gridColumnAlignment(.leading)
-            .padding(.top, 2)
-            .padding(.bottom, 2)
-        }
+        ShortcutGroupHeading(title: title, topics: [
+            HelpTopic(
+                title,
+                Text("The keys of the annotation editor, in place and in its window. A key works on its own, as the tools’ letters do, or with ⌘ or ⌃. Given to an action, Space does it when you let go of it; held while you drag, it still moves around the picture, or in place the selection. Return, Escape, Tab, Delete, the arrow keys, 1 to 9, Q, and the editor’s other ⌘ keys keep what they do.", bundle: .module)
+            ),
+            HelpTopic(
+                EditorShortcut.copy.title,
+                Text("In the editor, Copy keeps the window open unless Close after Copy or Save is on. Return copies and closes. In place, both copy and finish.", bundle: .module)
+            ),
+        ], topPadding: 2)
         ForEach(EditorShortcut.allCases, id: \.self) { action in
             SettingsRow(Text(verbatim: action.title)) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -47,7 +32,12 @@ struct EditorShortcutsGroup: View {
                         .validating { (key: EditorKey) in accepts(key, for: action) }
                         // The label beside it isn't tied to it, so VoiceOver would hear only "Record Shortcut".
                         .accessibilityLabel(Text(verbatim: action.title))
-                    if let notice, notice.action == action {
+                    if let warning = Self.backgroundWarning(
+                        for: shortcuts.key(for: action), offered: hasInPlaceBackground
+                    ) {
+                        SettingsWarning(Text(verbatim: warning)).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let notice, notice.target == action {
                         Text(notice.message)
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -64,9 +54,23 @@ struct EditorShortcutsGroup: View {
             }
             .disabled(shortcuts.isDefault)
         }
-        .onDisappear {
-            noticeTask?.cancel()
-            noticeTask = nil
+        .shortcutNotice($notice)
+        .alert(
+            Text(verbatim: pendingChange?.title ?? ""),
+            isPresented: Binding(get: { pendingChange != nil }, set: { if !$0 { pendingChange = nil } }),
+            presenting: pendingChange
+        ) { change in
+            Button(role: .cancel) {} label: { Text("Cancel", bundle: .module) }
+                .keyboardShortcut(.defaultAction)
+            Button {
+                guard let taken = change.commit(in: shortcuts) else { return }
+                notice = ShortcutNotice(target: change.target, message: Self.takenNotice(taken))
+            } label: {
+                if change.owners.isEmpty { Text("Use Anyway", bundle: .module) }
+                else { Text("Reassign", bundle: .module) }
+            }
+        } message: { change in
+            Text(verbatim: change.explanation)
         }
     }
 
@@ -77,18 +81,68 @@ struct EditorShortcutsGroup: View {
     /// Gives `action` the key recorded for it, and says which actions it was taken from.
     private func record(_ key: EditorKey?, for action: EditorShortcut) {
         let taken = shortcuts.setKey(key, for: action)
-        if let message = Self.takenNotice(taken) {
-            show(message, for: action)
-        } else if notice?.action == action {
-            notice = nil
-        }
+        notice = ShortcutNotice(target: action, message: Self.takenNotice(taken))
     }
 
     /// Refuses a key the editor keeps for itself, saying under the row what the editor does with it.
     private func accepts(_ key: EditorKey, for action: EditorShortcut) -> Bool {
-        guard let message = Self.keptNotice(key) else { return true }
-        show(message, for: action)
+        if let message = Self.keptNotice(key) {
+            notice = ShortcutNotice(target: action, message: message)
+            return false
+        }
+        guard let change = PendingChange(key, for: action, in: shortcuts, hasInPlaceBackground: hasInPlaceBackground)
+        else { return true }
+        // Finish recording before SwiftUI presents the alert so Return and Escape belong to the alert.
+        pendingChange = change
         return false
+    }
+
+    /// Reassigning a key that is also used by Mark Up requires just one informed decision.
+    @MainActor
+    struct PendingChange {
+        let key: EditorKey
+        let target: EditorShortcut
+        let original: EditorKey?
+        let owners: [EditorShortcut]
+        let explanation: String
+
+        var title: String {
+            owners.isEmpty ? String(localized: "Use ⇧⌘B for this action?", bundle: .module)
+                : ShortcutReassignment.title(keys: key.displayString)
+        }
+
+        init?(_ key: EditorKey, for target: EditorShortcut, in shortcuts: EditorShortcuts, hasInPlaceBackground: Bool) {
+            let owners = EditorShortcut.allCases.filter { $0 != target && shortcuts.key(for: $0) == key }
+            var messages = [String]()
+            if !owners.isEmpty {
+                let names = ListFormatter.localizedString(byJoining: owners.map(\.title))
+                messages.append(ShortcutReassignment.explanation(owner: names))
+            }
+            if let warning = EditorShortcutsGroup.backgroundWarning(for: key, offered: hasInPlaceBackground) {
+                messages.append(warning)
+            }
+            guard !messages.isEmpty else { return nil }
+            self.key = key
+            self.target = target
+            original = shortcuts.key(for: target)
+            self.owners = owners
+            explanation = messages.joined(separator: "\n\n")
+        }
+
+        func commit(in shortcuts: EditorShortcuts) -> [EditorShortcut]? {
+            guard shortcuts.key(for: target) == original,
+                  EditorShortcut.allCases.filter({ $0 != target && shortcuts.key(for: $0) == key }) == owners else { return nil }
+            return shortcuts.setKey(key, for: target)
+        }
+    }
+
+    private static var backgroundExplanation: String {
+        String(localized: "In Mark Up, ⇧⌘B toggles the background when a preset is available. Choose another shortcut to use this action there.", bundle: .module)
+    }
+
+    static func backgroundWarning(for key: EditorKey?, offered: Bool) -> String? {
+        guard offered, let key, EditorShortcuts.isInPlaceBackgroundKey(key) else { return nil }
+        return backgroundExplanation
     }
 
     /// What the row says when its key was taken from `taken`; nil when it was taken from none.
@@ -127,21 +181,8 @@ struct EditorShortcutsGroup: View {
         }
     }
 
-    private func show(_ message: String, for action: EditorShortcut) {
-        noticeTask?.cancel()
-        notice = (action, message)
-        AccessibilityNotification.Announcement(message).post()
-        noticeTask = Task {
-            try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled else { return }
-            if notice?.action == action { notice = nil }
-        }
-    }
-
     private func restoreDefaults() {
         shortcuts.restoreDefaults()
-        noticeTask?.cancel()
-        noticeTask = nil
         notice = nil
     }
 }

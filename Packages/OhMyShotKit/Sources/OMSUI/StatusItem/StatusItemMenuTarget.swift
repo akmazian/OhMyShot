@@ -25,7 +25,9 @@ final class StatusItemMenuTarget: NSObject, NSMenuItemValidation, NSMenuDelegate
 
     func item(for entry: StatusItemController.Entry) -> NSMenuItem {
         if let special = Self.special(entry) { return special }
-        let item = NSMenuItem(title: entry.title, action: entry.children == nil ? #selector(run(_:)) : nil, keyEquivalent: entry.keyEquivalent)
+        let item = NSMenuItem(title: entry.currentTitle?() ?? entry.title,
+                              action: entry.children == nil ? #selector(run(_:)) : nil, keyEquivalent: entry.keyEquivalent)
+        if let detail = entry.currentDetail { item.subtitle = detail() }
         item.target = self
         item.representedObject = Held(entry)
         if let shortcutName = entry.shortcutName {
@@ -51,7 +53,12 @@ final class StatusItemMenuTarget: NSObject, NSMenuItemValidation, NSMenuDelegate
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         guard let held = menuItem.representedObject as? Held else { return true }
         let entry = held.entry
+        guard entry.representsCurrentAction else { return false }
         if let title = entry.currentTitle?() { menuItem.title = title }
+        if let detail = entry.currentDetail {
+            let subtitle = detail()
+            if menuItem.subtitle != subtitle { menuItem.subtitle = subtitle }
+        }
         if let isHidden = entry.isHidden { menuItem.isHidden = isHidden() }
         if let isChecked = entry.isChecked { menuItem.state = isChecked() ? .on : .off }
         return entry.isEnabled?() ?? true
@@ -66,7 +73,7 @@ final class StatusItemMenuTarget: NSObject, NSMenuItemValidation, NSMenuDelegate
         // Once the menu has closed: a window opened while it was still up went behind the app in front
         // again as the menu closed, and a capture began over the closing menu.
         willPerform?()
-        Task { @MainActor in entry.perform() }
+        entry.invokeFromMenu()
     }
 
     /// The item for a separator or a group's title.

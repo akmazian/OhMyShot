@@ -60,6 +60,7 @@ public final class InPlaceAnnotationView: NSView {
     private var scannedCanvas: CGRect?
     let toolbar: InPlaceToolbar
     let capsule = StyleCapsule()
+    private let capsuleViewport = NSScrollView()
     private let actions: Actions
     private var adjustment: Adjustment?
     private var finished = false
@@ -67,16 +68,16 @@ public final class InPlaceAnnotationView: NSView {
     private var discard = InPlaceDiscardConfirmation()
     private var discardHint: Task<Void, Never>?
     private var isArmingDiscard = false
-    /// The last click on a tool's chip and whether it took the tool's lock off, so the second click of a double-click
-    /// keeps a lock it took off off and locks a tool it picked up, even one Settings keep in hand.
-    private var firstClick: (tool: AnnotationTool, at: ContinuousClock.Instant, unlocked: Bool)?
     enum PlacementZone: Equatable {
         case below
         case above
         case inside
+        case top
+        case bottom
     }
 
     private(set) var placementZone: PlacementZone?
+    private var pinnedToTop: Bool?
     /// What the capsule was last shown for, so a new tool or selection fades it in.
     private var capsuleAnchor: String?
     /// The selection as it was chosen, in pixels, to tell whether it is still there.
@@ -124,24 +125,39 @@ public final class InPlaceAnnotationView: NSView {
         addSubview(canvas)
         addSubview(chrome)
         addSubview(codeChips)
-        addSubview(capsule)
         addSubview(toolbar)
-        capsule.alphaValue = 0
+        capsuleViewport.drawsBackground = false
+        capsuleViewport.borderType = .noBorder
+        // A visible scroll bar also works with a mouse that cannot scroll sideways.
+        capsuleViewport.scrollerStyle = .legacy
+        capsuleViewport.documentView = capsule
+        addSubview(capsuleViewport)
+        capsuleViewport.alphaValue = 0
         // A web page a code points to opens once the overlay has gone, which would cover it: offered only while
         // nothing is drawn, as ending the capture would throw the marks away.
         codeChips.onOpen = { [weak self] url in
-            self?.perform(.cancel)
-            NSWorkspace.shared.open(url)
+            guard let self, !finished, !hasMarks else { return }
+            perform(.cancel)
+            if finished { NSWorkspace.shared.open(url) }
         }
-        codeChips.canOpenLinks = { [weak self] in self?.session.document.items.isEmpty ?? false }
+        codeChips.canOpenLinks = { [weak self] in
+            guard let self else { return false }
+            return !hasMarks && !finished && preparingSave == nil && !canvas.isEditingText
+        }
         codeChips.onCardClosed = { [weak self] in
             guard let self else { return }
             window?.makeFirstResponder(canvas)
         }
 
         toolbar.onTool = { [weak self] tool in self?.choose(tool) }
-        toolbar.onLockTool = { [weak self] tool in self?.lock(tool) }
+        toolbar.onLockTool = { [weak self] tool, trigger in
+            guard let self else { return }
+            clearDiscardHint()
+            canvas.toggleToolLock(tool, trigger: trigger, from: toolbar)
+        }
         toolbar.onAction = { [weak self] action in self?.perform(action) }
+        canvas.onToolsMenu = { [weak self] event in self?.toolbar.showToolsMenu(for: event) }
+        canvas.onBackgroundShortcut = { [weak self] event in self?.backgroundShortcut(event) }
         // A color kept here shows in the capsule at once.
         capsule.bind(to: session, canvas: canvas) { [weak self] in self?.refreshCapsule() }
         canvas.onCopy = { [weak self] in self?.perform(.copy) }
@@ -289,6 +305,19 @@ public final class InPlaceAnnotationView: NSView {
         placeAccessories()
     }
 
+    /// Keep chips at their natural size. On a narrow display, only the overflowing row scrolls.
+    private func accessorySize(_ accessory: NSView, in viewport: NSScrollView, width: CGFloat) -> CGSize {
+        let size = accessory.fittingSize
+        let scrolls = size.width > width
+        viewport.hasHorizontalScroller = scrolls
+        // Let the shadow extend past a row that fits.
+        viewport.clipsToBounds = scrolls
+        viewport.contentView.clipsToBounds = scrolls
+        accessory.frame = CGRect(origin: .zero, size: size)
+        let extra = scrolls ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        return CGSize(width: min(size.width, width), height: size.height + extra)
+    }
+
     /// The toolbar 10 pt below the selection and the style capsule 6 pt below it, both against the
     /// selection's right edge; above the selection without room below, inside its bottom without room
     /// either way, and always on the display. The side is chosen with room for the capsule whether it
@@ -298,20 +327,31 @@ public final class InPlaceAnnotationView: NSView {
         let selection = selectionRect
         // Resizing a window selection turns it into an area. Undo can turn it back.
         toolbar.offersBackground = !startsOnWindows || session.document.canvas.standardized != chosenCanvas.standardized
+        let reservedKey = toolbar.offersBackground ? InPlaceToolbar.backgroundKey : nil
+        if capsule.reservedBackgroundKey != reservedKey {
+            capsule.reservedBackgroundKey = reservedKey
+            capsule.refresh(from: session, canvas: canvas)
+        }
+        let margin: CGFloat = 8
+        let width = max(1, floor(bounds.width - 2 * margin))
+        toolbar.fit(within: width)
         let bar = toolbar.fittingSize
         let showsCapsule = !(session.currentKind == .select && session.selection.isEmpty)
-        let pill = capsule.fittingSize
+        let pill = accessorySize(capsule, in: capsuleViewport, width: width)
         let gap: CGFloat = 10
         let between: CGFloat = 6
-        let stack = bar.height + between + StyleCapsule.height
-        let margin: CGFloat = 8
+        let stack = bar.height + between + max(pill.height, StyleCapsule.height + bar.height - InPlaceToolbar.height)
         let fitsBelow = selection.maxY + gap + stack <= bounds.maxY - margin
         let fitsAbove = selection.minY - gap - stack >= bounds.minY + margin
         var barX = min(max(selection.maxX - bar.width, margin), bounds.maxX - margin - bar.width)
         var barY: CGFloat
         var capsuleY: CGFloat
         let newZone: PlacementZone
-        if fitsBelow {
+        if let pinnedToTop {
+            newZone = pinnedToTop ? .top : .bottom
+            barY = pinnedToTop ? margin : bounds.maxY - margin - bar.height
+            barX = max(margin, bounds.maxX - margin - bar.width)
+        } else if fitsBelow {
             newZone = .below
             barY = selection.maxY + gap
         } else if fitsAbove {
@@ -324,8 +364,10 @@ public final class InPlaceAnnotationView: NSView {
             barY = drawn.maxY - gap - bar.height
             barX = min(max(drawn.maxX - gap - bar.width, margin), bounds.maxX - margin - bar.width)
         }
-        barY = min(max(barY, margin), bounds.maxY - margin - bar.height)
-        capsuleY = newZone == .below ? barY + bar.height + between : barY - between - pill.height
+        let below = newZone == .below || newZone == .top
+        let minimumY = below ? margin : margin + between + pill.height
+        barY = min(max(barY, minimumY), bounds.maxY - margin - bar.height)
+        capsuleY = below ? barY + bar.height + between : barY - between - pill.height
         capsuleY = min(max(capsuleY, margin), bounds.maxY - margin - pill.height)
         let targetToolbarFrame = CGRect(x: barX, y: barY, width: bar.width, height: bar.height).integral
         // Against the toolbar's right edge, wherever the toolbar went.
@@ -333,38 +375,41 @@ public final class InPlaceAnnotationView: NSView {
         let targetCapsuleFrame = CGRect(x: capsuleX, y: capsuleY, width: pill.width, height: pill.height).integral
         let zoneFlipped = placementZone != nil && placementZone != newZone
         placementZone = newZone
-        if zoneFlipped, adjustment == nil, !toolbar.isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        toolbar.setMoveTarget(top: targetToolbarFrame.midY >= bounds.midY)
+        if pinnedToTop == nil, zoneFlipped, adjustment == nil, !toolbar.isHidden, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.15
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 toolbar.animator().frame = targetToolbarFrame
-                capsule.animator().frame = targetCapsuleFrame
+                capsuleViewport.animator().frame = targetCapsuleFrame
             }
         } else {
             toolbar.frame = targetToolbarFrame
-            capsule.frame = targetCapsuleFrame
+            capsuleViewport.frame = targetCapsuleFrame
         }
         // The size reading steps aside for the toolbar and capsule when they stand above the selection.
         chrome.avoiding = showsCapsule ? targetToolbarFrame.union(targetCapsuleFrame) : targetToolbarFrame
+        codeChips.avoiding = chrome.avoiding
         chrome.toolbarFrame = targetToolbarFrame
         toolbar.isHidden = adjustment != nil
         updateCodeChipsVisibility()
         let visible = showsCapsule && adjustment == nil && !canvas.isDragging
         let anchor = "\(session.currentKind.rawValue)|\(session.selection.map(\.uuidString).joined())"
-        let fades = visible && (capsule.alphaValue == 0 || anchor != capsuleAnchor)
+        let fades = visible && (capsuleViewport.alphaValue == 0 || anchor != capsuleAnchor)
         capsuleAnchor = visible ? anchor : nil
+        capsuleViewport.isHidden = !visible
         if !visible {
-            capsule.alphaValue = 0
+            capsuleViewport.alphaValue = 0
         } else if fades, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             // As in the editor: a new tool or selection fades the capsule in; nothing else moves it.
-            capsule.alphaValue = 0
+            capsuleViewport.alphaValue = 0
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = Theme.Motion.fade
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                capsule.animator().alphaValue = 1
+                capsuleViewport.animator().alphaValue = 1
             }
         } else {
-            capsule.alphaValue = 1
+            capsuleViewport.alphaValue = 1
         }
     }
 
@@ -378,6 +423,8 @@ public final class InPlaceAnnotationView: NSView {
         }
         switch event {
         case .document:
+            // Redo may restore marks without changing the scanned canvas or the tool.
+            codeChips.dismissCard()
             layoutSelection()
             // The selection changed by Undo or Redo is looked at again; a drag looks once it ends.
             if adjustment == nil { refreshCodes() }
@@ -424,35 +471,16 @@ public final class InPlaceAnnotationView: NSView {
         let unlocks = session.tool == tool && session.isToolLocked
         if unlocks {
             session.isToolLocked = false
-        } else if tool == .select {
-            session.tool = .select
         } else {
             session.tool = session.tool == tool ? .select : tool
         }
-        firstClick = (tool, .now, unlocks)
-        window?.makeFirstResponder(canvas)
-    }
-
-    /// A double-click on a chip keeps its tool in hand, unless its first click took the lock off; VoiceOver's Lock Tool
-    /// and Unlock Tool, with no click before them, turn the lock over.
-    private func lock(_ tool: AnnotationTool) {
-        guard tool.isPutDownAfterMark else { return }
-        canvas.cancelSpaceTap()
-        clearDiscardHint()
-        let recent = firstClick.flatMap { $0.tool == tool && $0.at.duration(to: .now) <= .seconds(NSEvent.doubleClickInterval) ? $0 : nil }
-        firstClick = nil
-        if recent?.unlocked ?? (session.tool == tool && session.isToolLocked) {
-            session.isToolLocked = false
-            VoiceOver.announce(String(localized: "\(tool.name) unlocked", bundle: .module), from: toolbar)
-        } else {
-            session.lockTool(tool)
-            VoiceOver.announce(String(localized: "\(tool.name) locked", bundle: .module), from: toolbar)
-        }
-        window?.makeFirstResponder(canvas)
+        canvas.recordToolClick(tool, unlocked: unlocks)
     }
 
     private func perform(_ action: InPlaceToolbar.Action) {
-        guard !finished, preparingSave == nil else { return }
+        // Keyboard and accessibility actions can arrive between a press and its
+        // release, before the first pixels of a new mask exist in the document.
+        guard !finished, preparingSave == nil, adjustment == nil, !canvas.isDragging else { return }
         canvas.cancelSpaceTap()
         if action != .cancel { clearDiscardHint() }
         switch action {
@@ -460,6 +488,11 @@ public final class InPlaceAnnotationView: NSView {
             canvas.undo(nil)
         case .redo:
             canvas.redo(nil)
+        case .moveControls:
+            pinnedToTop = toolbar.movesToTop
+            placeAccessories()
+            if !canvas.isEditingText { window?.makeFirstResponder(canvas) }
+            NSAccessibility.post(element: toolbar, notification: .layoutChanged)
         case .background:
             guard toolbar.offersBackground else { return }
             toolbar.appliesBackground.toggle()
@@ -488,14 +521,16 @@ public final class InPlaceAnnotationView: NSView {
         case .save:
             if let prepareSave = actions.prepareSave {
                 guard let result = result() else { return NSSound.beep() }
+                let revision = session.documentRevision
                 preparingSave = Task { [weak self, weak window] in
                     guard !Task.isCancelled else { return }
                     let save = await prepareSave(result, window)
                     guard let self, !Task.isCancelled, !finished else { return }
                     preparingSave = nil
-                    guard let save else {
+                    guard let save, session.documentRevision == revision, adjustment == nil,
+                          !canvas.isDragging, !canvas.isEditingText else {
                         window?.makeKey()
-                        window?.makeFirstResponder(canvas)
+                        if !canvas.isEditingText { window?.makeFirstResponder(canvas) }
                         return
                     }
                     finish { (_: Actions) in save() }
@@ -520,12 +555,52 @@ public final class InPlaceAnnotationView: NSView {
     /// Finishes as Open in Editor does when the overlay has to go without being asked to (its display changed), so marks
     /// are kept rather than thrown away. A text mark being written ends first, and an empty one goes, as it does when
     /// its editing ends; with no marks left nothing is done, and the overlay is cancelled as before.
-    public func openInEditorIfMarked() {
+    /// Returns false when the editable selection is still needed to retry the handoff.
+    @discardableResult
+    public func openInEditorIfMarked() -> Bool {
+        guard !finished else { return true }
         preparingSave?.cancel()
         preparingSave = nil
         canvas.endEditing()
-        guard hasMarks else { return }
-        perform(.openInEditor)
+        guard hasMarks else { return true }
+        guard let result = result() else { return false }
+        finish { $0.openInEditor(result) }
+        return finished
+    }
+
+    enum QuitChoice { case save, discard, cancel }
+
+    public func finishBeforeQuitting() async -> Bool {
+        await finishBeforeQuitting {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Save your marks before quitting?", bundle: .module)
+            alert.addButton(withTitle: String(localized: "Save", bundle: .module))
+            alert.addButton(withTitle: String(localized: "Cancel", bundle: .module))
+            alert.addButton(withTitle: String(localized: "Discard Edits", bundle: .module)).hasDestructiveAction = true
+            if let level = window?.level { alert.window.level = NSWindow.Level(rawValue: level.rawValue + 1) }
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: return .save
+            case .alertThirdButtonReturn: return .discard
+            default: return .cancel
+            }
+        }
+    }
+
+    func finishBeforeQuitting(choose: () -> QuitChoice) async -> Bool {
+        if finished { return true }
+        if let preparingSave {
+            await preparingSave.value
+            return finished
+        }
+        canvas.endEditing()
+        switch hasMarks ? choose() : .discard {
+        case .cancel: return false
+        case .discard: finish { $0.cancel() }
+        case .save:
+            perform(.save)
+            await preparingSave?.value
+        }
+        return finished
     }
 
     private func clearDiscardHint() {
@@ -563,12 +638,13 @@ public final class InPlaceAnnotationView: NSView {
         let pixels = document.canvas.standardized.integral.intersection(document.imageBounds)
         guard !pixels.isNull, pixels.width >= 1, pixels.height >= 1, let cropped = session.base.cropping(to: pixels) else { return nil }
         let space = session.base.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
-        guard let context = CGContext(
+        let context = CGContext(
             data: nil, width: Int(pixels.width), height: Int(pixels.height), bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-        context.draw(cropped, in: CGRect(origin: .zero, size: pixels.size))
-        guard let capture = context.makeImage() else { return nil }
+        )
+        context?.draw(cropped, in: CGRect(origin: .zero, size: pixels.size))
+        // Under memory pressure a crop can share the original bitmap until the editor has saved it.
+        let capture = context?.makeImage() ?? cropped
         var marks = AnnotationDocument(pixelSize: pixels.size, scale: document.scale)
         marks.items = document.items.map { $0.translated(by: CGSize(width: -pixels.minX, height: -pixels.minY)) }
         let scale = document.scale
@@ -586,7 +662,7 @@ public final class InPlaceAnnotationView: NSView {
     /// the toolbar, and the capsule.
     public override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        if hit === toolbar || hit.isDescendant(of: toolbar) || hit === capsule || hit.isDescendant(of: capsule) { return hit }
+        if hit === toolbar || hit.isDescendant(of: toolbar) || hit === capsuleViewport || hit.isDescendant(of: capsuleViewport) { return hit }
         // The code chips answer only over a chip or the card, or anywhere while a card is open, to close it.
         if hit === codeChips || hit.isDescendant(of: codeChips) { return hit }
         let local = convert(point, from: superview)
@@ -594,7 +670,7 @@ public final class InPlaceAnnotationView: NSView {
         if handle(at: local, toolInHand: session.tool != .select) != nil { return self }
         if hit === canvas || hit.isDescendant(of: canvas) {
             if canvas.isSpaceHeld { return self }
-            if session.tool == .select, session.document.items.isEmpty, canvas.mark(at: convert(local, to: canvas)) == nil { return self }
+            if session.tool == .select, session.document.items.isEmpty { return self }
             return hit
         }
         return self
@@ -609,12 +685,9 @@ public final class InPlaceAnnotationView: NSView {
         if toolInHand, rect.insetBy(dx: 1.5, dy: 1.5).contains(point) { return nil }
         let cornerReach = min(Self.cornerReach, rect.width / 4, rect.height / 4)
         let edgeReach = min(Self.edgeReach, rect.width / 6, rect.height / 6)
-        let corners: [(Handle, CGPoint)] = [
-            (.topLeft, CGPoint(x: rect.minX, y: rect.minY)), (.topRight, CGPoint(x: rect.maxX, y: rect.minY)),
-            (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY)), (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)),
-        ]
-        if let corner = corners.first(where: { hypot($0.1.x - point.x, $0.1.y - point.y) <= max(cornerReach, 4) }) {
-            return corner.0
+        for corner in Handle.corners {
+            let center = corner.point(on: rect)
+            if hypot(center.x - point.x, center.y - point.y) <= max(cornerReach, 4) { return corner }
         }
         let insideX = point.x > rect.minX && point.x < rect.maxX
         let insideY = point.y > rect.minY && point.y < rect.maxY
@@ -628,26 +701,13 @@ public final class InPlaceAnnotationView: NSView {
 
     private func cursor(at point: CGPoint, overCanvas: Bool) -> NSCursor? {
         if let handle = handle(at: point, toolInHand: session.tool != .select) {
-            return switch handle {
-            case .topLeft: NSCursor.frameResize(position: .topLeft, directions: .all)
-            case .top: NSCursor.frameResize(position: .top, directions: .all)
-            case .topRight: NSCursor.frameResize(position: .topRight, directions: .all)
-            case .right: NSCursor.frameResize(position: .right, directions: .all)
-            case .bottomRight: NSCursor.frameResize(position: .bottomRight, directions: .all)
-            case .bottom: NSCursor.frameResize(position: .bottom, directions: .all)
-            case .bottomLeft: NSCursor.frameResize(position: .bottomLeft, directions: .all)
-            case .left: NSCursor.frameResize(position: .left, directions: .all)
-            case .start, .end, .bend, .tail: .crosshair
-            }
+            return AnnotationCanvasView.resizeCursor(for: handle)
         }
         if canvas.isSpaceHeld, selectionRect.contains(point) {
             return .openHand
         }
         if session.tool == .select, selectionRect.contains(point) {
-            if session.document.items.isEmpty {
-                return overCanvas && canvas.mark(at: convert(point, to: canvas)) != nil ? nil : .openHand
-            }
-            return nil
+            return session.document.items.isEmpty ? .openHand : nil
         }
         return overCanvas ? nil : (session.document.items.isEmpty ? .crosshair : .arrow)
     }
@@ -714,6 +774,8 @@ public final class InPlaceAnnotationView: NSView {
         guard let adjustment else { return }
         let point = convert(event.locationInWindow, from: nil)
         let limits = bounds
+        let shift = event.modifierFlags.contains(.shift)
+        var fixedCorner: CGPoint?
         var rect: CGRect
         switch adjustment {
         case .moving(let start, let original):
@@ -725,10 +787,22 @@ public final class InPlaceAnnotationView: NSView {
             // The edge where the pointer took hold of it, then held to the display.
             let held = CGPoint(x: point.x + grip.dx, y: point.y + grip.dy)
             let clamped = CGPoint(x: min(max(held.x, limits.minX), limits.maxX), y: min(max(held.y, limits.minY), limits.maxY))
-            rect = Geometry.resized(original, dragging: handle, to: clamped, keepingAspect: event.modifierFlags.contains(.shift))
+            rect = Geometry.resized(original, dragging: handle, to: clamped, keepingAspect: shift)
+            if shift, Handle.corners.contains(handle) { fixedCorner = handle.opposite.point(on: original) }
         case .selecting(let start):
             let clamped = CGPoint(x: min(max(point.x, limits.minX), limits.maxX), y: min(max(point.y, limits.minY), limits.maxY))
-            rect = Geometry.rect(from: start, to: clamped, square: event.modifierFlags.contains(.shift))
+            rect = Geometry.rect(from: start, to: clamped, square: shift)
+            if shift { fixedCorner = start }
+        }
+        // A constrained drag can grow past the screen along the shorter axis even with the pointer
+        // clamped. Shrink both dimensions about the fixed corner, also after crossing either edge.
+        if let anchor = fixedCorner, !rect.isEmpty, !limits.contains(rect) {
+            let clipped = rect.intersection(limits)
+            let factor = min(clipped.width / rect.width, clipped.height / rect.height)
+            rect = CGRect(
+                x: anchor.x + (rect.minX - anchor.x) * factor, y: anchor.y + (rect.minY - anchor.y) * factor,
+                width: rect.width * factor, height: rect.height * factor
+            )
         }
         rect = rect.intersection(limits)
         guard !rect.isNull, rect.width >= Self.smallest, rect.height >= Self.smallest else { return }
@@ -746,19 +820,28 @@ public final class InPlaceAnnotationView: NSView {
 
     public override func mouseUp(with event: NSEvent) {
         guard let adjustment else { return }
-        self.adjustment = nil
-        chrome.showsThirds = false
-        onEdgeDrag?(nil)
         let name = switch adjustment {
         case .moving: String(localized: "Move Selection", bundle: .module)
         case .resizing: String(localized: "Resize Selection", bundle: .module)
         case .selecting: String(localized: "Select Area", bundle: .module)
         }
-        session.endLiveChange(actionName: name)
-        refreshCodes()
-        placeAccessories()
+        finishAdjustment(actionName: name)
         updateCursor(event)
         NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
+    /// Escape restores the selection. Even without any movement, beginning the drag cleared its code chips.
+    private func finishAdjustment(actionName: String?) {
+        adjustment = nil
+        chrome.showsThirds = false
+        onEdgeDrag?(nil)
+        if let actionName {
+            session.endLiveChange(actionName: actionName)
+        } else {
+            session.cancelLiveChange()
+        }
+        refreshCodes()
+        placeAccessories()
     }
 
     /// A right-click on the frame, outside it, or on the canvas away from the marks (marks keep their own menu).
@@ -784,6 +867,16 @@ public final class InPlaceAnnotationView: NSView {
         }
     }
 
+    /// A legacy ⇧⌘B assignment remains usable in the window and in a selection without a preset.
+    /// When a field or code card owns the key, do not pass it on to a legacy Save or tool binding.
+    private func backgroundShortcut(_ event: NSEvent) -> Bool? {
+        guard EditorKey(event: event) == InPlaceToolbar.backgroundKey else { return nil }
+        guard !canvas.isEditingText, !codeChips.isShowingCard else { return false }
+        guard toolbar.offersBackground else { return nil }
+        if !event.isARepeat { perform(.background) }
+        return true
+    }
+
     /// ⌘E opens the marked selection in the editor; ⇧⌘P pins and ⇧⌘U uploads, as on a card, Caps Lock on or off;
     /// the tools keep their plain letters (P is the Pen).
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -793,9 +886,8 @@ public final class InPlaceAnnotationView: NSView {
             return true
         }
         guard flags == [.command, .shift] else { return super.performKeyEquivalent(with: event) }
+        if let result = backgroundShortcut(event) { return result }
         switch event.charactersIgnoringModifiers?.lowercased() {
-        case "b" where toolbar.offersBackground && !canvas.isEditingText && !codeChips.isShowingCard:
-            if !event.isARepeat { perform(.background) }
         case "p" where actions.pin != nil:
             perform(.pin)
         case "u" where actions.upload != nil:
@@ -819,11 +911,9 @@ public final class InPlaceAnnotationView: NSView {
             if codeChips.isShowingCard {
                 codeChips.dismissCard()
             } else if adjustment != nil {
-                adjustment = nil
-                chrome.showsThirds = false
-                onEdgeDrag?(nil)
-                session.cancelLiveChange()
-                placeAccessories()
+                finishAdjustment(actionName: nil)
+            } else if session.isInLiveChange {
+                return
             } else if session.tool != .select {
                 session.tool = .select
             } else {
@@ -906,7 +996,7 @@ public final class InPlaceAnnotationView: NSView {
             if case .textHighlight(let highlight) = item.shape { return "textHighlight(\(highlight.rects.map { NSStringFromRect($0) }.joined(separator: "|")))" }
             return AnnotationSession.tool(for: item).rawValue
         }.joined(separator: ",")
-        return "codes=[\(codeChips.isHidden ? "hidden" : codeChips.shownPayloads.joined(separator: "|"))] selection=\(NSStringFromRect(selectionRect)) canvas=\(NSStringFromRect(session.document.canvas)) tool=\(session.tool.rawValue) marks=[\(marks)] toolbar=\(NSStringFromRect(toolbar.frame)) capsule=\(capsule.alphaValue > 0 ? NSStringFromRect(capsule.frame) : "hidden") undo=\(session.undoManager.canUndo ? session.undoManager.undoActionName : "-") canvasZoom=\(canvas.zoom) canvasPicture=\(NSStringFromRect(canvas.pictureFrame)) suggestions=\(session.isFindingRedactions ? "finding" : session.couldNotFindRedactions ? "failed" : "\(session.openRedactionSuggestions.count)") textlines=\(session.isFindingTextLines ? "finding" : session.couldNotFindTextLines ? "failed" : "\(session.textLines.count)")"
+        return "codes=[\(codeChips.isHidden ? "hidden" : codeChips.shownPayloads.joined(separator: "|"))] selection=\(NSStringFromRect(selectionRect)) canvas=\(NSStringFromRect(session.document.canvas)) tool=\(session.tool.rawValue) marks=[\(marks)] toolbar=\(NSStringFromRect(toolbar.frame)) capsule=\(capsuleViewport.alphaValue > 0 ? NSStringFromRect(capsuleViewport.frame) : "hidden") undo=\(session.undoManager.canUndo ? session.undoManager.undoActionName : "-") canvasZoom=\(canvas.zoom) canvasPicture=\(NSStringFromRect(canvas.pictureFrame)) suggestions=\(session.isFindingRedactions ? "finding" : session.couldNotFindRedactions ? "failed" : "\(session.openRedactionSuggestions.count)") textlines=\(session.isFindingTextLines ? "finding" : session.couldNotFindTextLines ? "failed" : "\(session.textLines.count)")"
     }
     #endif
 }

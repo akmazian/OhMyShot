@@ -6,10 +6,8 @@ import Testing
 @MainActor
 struct SettingsResetTests {
     @Test func resetPutsChoicesBackAndKeepsWhatTheAppKeeps() throws {
-        let suite = "OMSCoreTests-\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let settings = SettingsStore(defaults: defaults)
+        let (settings, defaults, cleanUp) = try makeSettings()
+        defer { cleanUp() }
         settings.playSounds = false
         settings.freezeScreen = false
         settings.screenshotFormat = .jpeg
@@ -38,6 +36,20 @@ struct SettingsResetTests {
             #expect(store.hidesDesktopIcons)
             #expect(store.nextFileNumber == 7)
             #expect(store.historyRetention == .oneMonth)
+        }
+    }
+
+    @Test func foreverIsOptInAndNeverRemainsOffAcrossLaunchesAndResets() throws {
+        let (settings, defaults, cleanUp) = try makeSettings()
+        defer { cleanUp() }
+        #expect(settings.historyRetention == .oneWeek)
+        for retention in [HistoryRetention.never, .oneDay, .threeDays, .oneWeek, .oneMonth, .forever, .never] {
+            settings.historyRetention = retention
+            let relaunched = SettingsStore(defaults: defaults)
+            #expect(relaunched.historyRetention == retention)
+            relaunched.resetToDefaults()
+            #expect(defaults.string(forKey: "historyRetention") == retention.rawValue)
+            #expect(SettingsStore(defaults: defaults).historyRetention == retention)
         }
     }
 

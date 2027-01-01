@@ -26,7 +26,7 @@ public final class PinController {
         public let onBackground: Data?
         /// Whether handing the capture over requires its background, even when the saved background is missing.
         public let requiresBackground: Bool
-        /// Incremented whenever the pin's own pixels are replaced in place (edited or transformed).
+        /// Identifies these pixels across relaunches and drag exports.
         public let imageRevision: UInt64
         /// Only for a file pin. Computed from the very bytes decoded for the window, and dropped on pixel edits.
         let sourceDigest: Data?
@@ -34,6 +34,14 @@ public final class PinController {
         public let output: ScreenshotOutput?
         /// Optional custom capture shortcut clipboard format captured at pin time.
         public let clipboardFormat: ClipboardFormat?
+
+        /// A failed manifest commit can roll the pin back after an export. Never reuse a sequential cache key
+        /// for a different edit of those same starting pixels.
+        static func newImageRevision(replacing previous: UInt64? = nil) -> UInt64 {
+            var revision: UInt64
+            repeat { revision = .random(in: (1 << 63)...UInt64.max) } while revision == previous
+            return revision
+        }
 
         init(
             id: UUID, content: Content, origin: Origin, pinnedAt: Date = .now, onBackground: Data? = nil, requiresBackground: Bool? = nil,
@@ -156,9 +164,6 @@ public final class PinController {
     struct ClosedSnapshot {
         let record: PinArchive.Record
         let onBackground: Data?
-        let rotationSteps: Int
-        let flippedHorizontal: Bool
-        let flippedVertical: Bool
         var png: Data?
         var encoding: Task<Data?, Never>?
 
@@ -182,13 +187,14 @@ public final class PinController {
     /// Back to front, as they are stacked: a pin opened or clicked goes last.
     private var windows: [PinWindow] = []
     private var closedPins: [ClosedSnapshot] = []
+    private(set) var pendingRestores: [UUID: Task<Void, Never>] = [:]
     var closedBytes: Int { closedPins.reduce(0) { $0 + $1.byteCount } }
     private let textReader = PinTextReader()
     private var windowLease: ActiveResources.Lease?
     public private(set) var areHidden = false
     private(set) var groups: [PinGroup] = []
     private let archive: PinArchive
-    private var restoreRequest = UUID()
+    private var restoreRequest: UUID?
     let groupMenuTarget = StatusItemMenuTarget()
     /// Whether the pins are kept for the next launch, as Settings says; asked again when Settings changes.
     private var isKeeping: Bool
@@ -231,7 +237,7 @@ public final class PinController {
         _ image: CGImage, scale: CGFloat, origin: Origin, over area: CGRect? = nil, onBackground: Data? = nil,
         sourceDigest: Data? = nil, output: ScreenshotOutput? = nil, clipboardFormat: ClipboardFormat? = nil
     ) -> UUID {
-        open(.image(image, scale: scale.isFinite && scale > 0 ? scale : 1), origin: origin, over: area, onBackground: onBackground,
+        open(.image(image, scale: PinGeometry.pictureScale(scale, for: image)), origin: origin, over: area, onBackground: onBackground,
              sourceDigest: sourceDigest, output: output, clipboardFormat: clipboardFormat)
     }
 
@@ -275,8 +281,8 @@ public final class PinController {
         let window = PinWindow(pin: pin, frame: frame, zoom: zoom, opacity: opacity, appearance: appearance, actions: actions, textReader: textReader)
         window.groupController = self
         if let groupID, group(id: groupID) != nil { window.groupID = groupID }
-        window.onClose = { [weak self] in self?.close($0) }
-        window.onCloseAll = { [weak self] in self?.closeAll() }
+        window.onClose = { [weak self] in self?.requestClose([$0], all: false) }
+        window.onCloseAll = { [weak self] in self?.requestCloseAll() }
         window.onChange = { [weak self] in self?.changed() }
         window.onAdjust = { [weak self] in self?.scheduleSave() }
         window.onImageUpdated = { [weak self] updated in
@@ -300,8 +306,12 @@ public final class PinController {
     public func restoreLastClosedPin() -> Bool {
         guard let snapshot = closedPins.popLast() else { return false }
         if let encoding = snapshot.encoding {
-            Task { [weak self] in
-                if let png = await encoding.value { _ = self?.restore(snapshot, png: png) }
+            let id = snapshot.record.id
+            pendingRestores[id] = Task { [weak self] in
+                let png = await withTaskCancellationHandler { await encoding.value } onCancel: { encoding.cancel() }
+                guard let self, !Task.isCancelled else { return }
+                pendingRestores[id] = nil
+                if let png { _ = restore(snapshot, png: png) }
                 else { NSSound.beep() }
             }
             return true
@@ -317,7 +327,7 @@ public final class PinController {
         if areHidden { setHidden(false) }
         let restoredFrame = PinGeometry.recovered(record.frame, on: Self.screens) ?? record.frame
         let window = add(pin, frame: restoredFrame, zoom: record.zoom, opacity: record.opacity, groupID: record.groupID)
-        window.restoreState(from: snapshot)
+        window.restoreArchiveOverrides(from: record)
         if record.locked { window.setLocked(true) }
         window.setWindowHidden(isHidden(window))
         if isKeeping, let picture {
@@ -331,12 +341,16 @@ public final class PinController {
     /// Opens the pins that were open when the app last quit, where they were (on the nearest display when theirs is
     /// gone) and hidden if they were. While Settings doesn't keep pins, removes what an earlier launch kept instead.
     public func restore() {
+        guard isKeeping, settings.pinsComeBack else {
+            restoreRequest = nil
+            return archive.removeAll()
+        }
         let request = UUID()
         restoreRequest = request
-        guard isKeeping, settings.pinsComeBack else { return archive.removeAll() }
         archive.load { [weak self] manifest, pictures, onBackground in
             guard let self, restoreRequest == request, isKeeping, settings.pinsComeBack else { return }
             reopen(manifest, pictures: pictures, onBackground: onBackground)
+            if restoreRequest == request { restoreRequest = nil }
         }
     }
 
@@ -355,9 +369,7 @@ public final class PinController {
             let kept = CGRect(x: record.frame.minX, y: record.frame.maxY - base.height * zoom, width: base.width * zoom, height: base.height * zoom)
             let frame = PinGeometry.recovered(kept, on: screens) ?? kept
             let window = add(pin, frame: frame, zoom: zoom, opacity: record.opacity, groupID: record.groupID)
-            if record.shadowOverride != nil || record.borderOverride != nil || record.isTransformed != nil {
-                window.restoreArchiveOverrides(shadow: record.shadowOverride, border: record.borderOverride, isTransformed: record.isTransformed)
-            }
+            window.restoreArchiveOverrides(from: record)
             if record.locked { window.setLocked(true) }
             if !isHidden(window) { window.setWindowHidden(false) }
         }
@@ -369,7 +381,7 @@ public final class PinController {
     /// kept goes.
     public func keepingChanged() {
         guard settings.pinsComeBack != isKeeping else { return }
-        restoreRequest = UUID()
+        restoreRequest = nil
         isKeeping = settings.pinsComeBack
         guard isKeeping else {
             pendingSave?.cancel()
@@ -482,7 +494,99 @@ public final class PinController {
         for window in windows { window.setLocked(false) }
     }
 
+    enum CloseChoice { case hide, cancel, discard }
+    var confirmPinLoss: (Int) -> CloseChoice = { count in
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = count == 1
+            ? String(localized: "This pin can’t be restored after closing.", bundle: .module)
+            : String(localized: "Some pins can’t be restored after closing.", bundle: .module)
+        alert.informativeText = String(localized: "Pins to close, including hidden pins: \(count). Hide all pins to keep their contents and positions.", bundle: .module)
+        alert.addButton(withTitle: String(localized: "Hide All Pins", bundle: .module))
+        alert.addButton(withTitle: String(localized: "Cancel", bundle: .module))
+        alert.addButton(withTitle: count == 1 ? String(localized: "Close", bundle: .module)
+                                          : String(localized: "Close All Pins", bundle: .module)).hasDestructiveAction = true
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .hide
+        case .alertThirdButtonReturn: return .discard
+        default: return .cancel
+        }
+    }
+    private(set) var pendingCloses: Set<UUID> = []
+
+    /// Check the actual encoded data before closing. Raw bitmap size is not a reliable PNG estimate.
+    /// Hidden and locked groups count too. No change to the archive is made until the check finishes.
+    public func requestCloseAll() { requestClose(windows, all: true) }
+
+    private func requestClose(_ candidates: [PinWindow], all: Bool) {
+        let ids = Set(candidates.map { $0.pin.id })
+        guard !ids.isEmpty, pendingCloses.isDisjoint(with: ids) else { return }
+        let revisions = candidates.map { $0.pin.imageRevision }
+        func stillCurrent() -> Bool {
+            (!all || Set(windows.map { $0.pin.id }) == ids)
+                && zip(candidates, revisions).allSatisfy { window, revision in
+                    windows.contains(where: { $0 === window }) && window.pin.imageRevision == revision
+                }
+        }
+        func finish(_ prepared: [UUID: Data]?) {
+            defer { pendingCloses.subtract(ids) }
+            guard stillCurrent() else { return }
+            if let prepared, !all || pendingRestores.isEmpty {
+                let snapshots = candidates.compactMap { window -> ClosedSnapshot? in
+                    guard var result = window.closedSnapshot() else { return nil }
+                    result.png = prepared[window.pin.id]
+                    if window.isPicture && result.png == nil { return nil }
+                    return result
+                }
+                if snapshots.count == candidates.count, snapshots.count <= Self.maxClosedPins,
+                   snapshots.reduce(0, { $0 + $1.byteCount }) <= Self.closedByteLimit {
+                    closedPins.append(contentsOf: snapshots)
+                    trimClosedPins()
+                    for window in candidates {
+                        window.tearDown()
+                        if isKeeping { archive.forget(window.pin.id) }
+                    }
+                    windows.removeAll { ids.contains($0.pin.id) }
+                    finishClosing()
+                    return
+                }
+            }
+            let choice = confirmPinLoss(ids.count)
+            guard stillCurrent() else { return }
+            switch choice {
+            case .hide: setHidden(true)
+            case .cancel: break
+            case .discard:
+                if all { closeAll() } else { close(candidates[0]) }
+            }
+        }
+        pendingCloses.formUnion(ids)
+        guard candidates.count <= Self.maxClosedPins else { finish(nil); return }
+        guard candidates.contains(where: \.isPicture) else { finish([:]); return }
+        Task {
+            var prepared: [UUID: Data] = [:], remaining = Self.closedByteLimit
+            for window in candidates {
+                guard stillCurrent(), let cost = window.closedSnapshot()?.byteCount, cost <= remaining else {
+                    finish(nil)
+                    return
+                }
+                remaining -= cost
+                if case .image(let image, _) = window.pin.content {
+                    guard let png = try? await ImageExporter.encode(image, as: .png), png.count <= remaining else {
+                        finish(nil)
+                        return
+                    }
+                    remaining -= png.count
+                    prepared[window.pin.id] = png
+                }
+            }
+            finish(prepared)
+        }
+    }
+
     public func closeAll() {
+        for restore in pendingRestores.values { restore.cancel() }
+        pendingRestores.removeAll()
         guard !windows.isEmpty else { return }
         for window in windows {
             recordClosed(window)
@@ -500,17 +604,15 @@ public final class PinController {
 
     /// Refreshes any open picture pin backed by `captureID` when the underlying capture is edited.
     public func update(captureID: UUID, image: CGImage, scale: CGFloat) {
-        let safeScale = scale.isFinite && scale > 0 ? scale : 1
         for window in windows where window.pin.origin == .capture(captureID) && window.isPicture {
-            window.updateImage(image, scale: safeScale)
+            window.updateImage(image, scale: scale)
         }
     }
 
     /// Refreshes a specific open picture pin by its own ID after editing, detaching stale file/capture origin for drag.
     public func update(pinID: UUID, image: CGImage, scale: CGFloat) {
-        let safeScale = scale.isFinite && scale > 0 ? scale : 1
         for window in windows where window.pin.id == pinID && window.isPicture {
-            window.updateImage(image, scale: safeScale, options: .init(detachOrigin: true))
+            window.updateImage(image, scale: scale, options: .init(detachOrigin: true))
         }
     }
 
@@ -629,7 +731,6 @@ public final class PinController {
     }
 
     #if DEBUG
-    /// The newest pin, for scripted checks.
     public var debugSummary: String {
         windows.map { "\(NSStringFromRect($0.frame)) zoom=\(String(format: "%.2f", $0.zoom)) opacity=\(String(format: "%.2f", $0.opacity)) locked=\($0.isLocked) key=\($0.isKeyWindow) id=\($0.windowNumber)" }
             .joined(separator: "; ")

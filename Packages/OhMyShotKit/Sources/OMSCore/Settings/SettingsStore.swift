@@ -208,8 +208,12 @@ public final class SettingsStore {
         didSet { defaults.set(watermarkSize, forKey: Key.watermarkSize) }
     }
 
+    /// Only the latest reservation can return its number, even across a counter reset.
+    @ObservationIgnored var fileCounterGeneration = UUID()
+
     /// Resets `{counter}` back to 1.
     public func resetFileCounter() {
+        fileCounterGeneration = UUID()
         nextFileNumber = Default.nextFileNumber
     }
 
@@ -370,14 +374,25 @@ public final class SettingsStore {
         didSet { defaults.set(screenshotShowsCursor, forKey: Key.screenshotShowsCursor) }
     }
 
-    /// How the capture overlay's magnifier shows the pixels at the pointer: magnified (the default) or at their own size.
+    /// How the capture overlay's magnifier shows the pixels at the pointer: magnified (the default), at their own size, or not
+    /// at all.
     public var captureLoupeStyle: CaptureLoupeStyle {
         didSet { defaults.set(captureLoupeStyle.rawValue, forKey: Key.captureLoupeStyle) }
     }
 
-    /// The actual-size lens's size; Small leaves more of the screen visible.
+    /// The square and the actual-size lens's size; Small leaves more of the screen visible.
     public var captureLoupeSize: CaptureLoupeSize {
         didSet { defaults.set(captureLoupeSize.rawValue, forKey: Key.captureLoupeSize) }
+    }
+
+    /// How the magnifier is drawn, and which one Command brings up.
+    public var captureLoupeLook: CaptureLoupeLook {
+        didSet { defaults.set(try? JSONEncoder().encode(captureLoupeLook), forKey: Key.captureLoupeLook) }
+    }
+
+    /// When lines through the pointer cross the display while an area is chosen.
+    public var captureGuideLines: CaptureGuideLines {
+        didSet { defaults.set(captureGuideLines.rawValue, forKey: Key.captureGuideLines) }
     }
 
     /// When the capture overlay lists the keys that work right then in a panel in a corner of the screen: always (the
@@ -400,6 +415,11 @@ public final class SettingsStore {
     /// pulls edges as the pointer passes, which only a person who wants it should have to put up with.
     public var snapSelectionToText: Bool {
         didSet { defaults.set(snapSelectionToText, forKey: Key.snapSelectionToText) }
+    }
+
+    /// While an area is chosen, the window or part of one under the pointer is highlighted and a click takes it.
+    public var snapSelectionToElements: Bool {
+        didSet { defaults.set(snapSelectionToElements, forKey: Key.snapSelectionToElements) }
     }
 
     /// QR codes and barcodes are looked for: a chip over each one in a selection that stays on a frozen screen
@@ -569,6 +589,16 @@ public final class SettingsStore {
         didSet { defaults.set(recordingShowsControls, forKey: Key.recordingShowsControls) }
     }
 
+    /// A primary click on the recording timer opens the normal menu instead of stopping the recording.
+    public var recordingTimerOpensMenu: Bool {
+        didSet { defaults.set(recordingTimerOpensMenu, forKey: Key.recordingTimerOpensMenu) }
+    }
+
+    /// Live speech and translation are opt-in and use audio already selected for the recording.
+    public var recordingCaptions: RecordingCaptionSettings {
+        didSet { defaults.set(try? JSONEncoder().encode(recordingCaptions), forKey: Key.recordingCaptions) }
+    }
+
     /// Whether recordings show the keys pressed. Toggled on the recording bar.
     public var recordingShowsKeystrokes: Bool {
         didSet { defaults.set(recordingShowsKeystrokes, forKey: Key.recordingShowsKeystrokes) }
@@ -656,7 +686,18 @@ public final class SettingsStore {
     }
 
     /// Zoom presets offered in Settings and the recording bar (up to 10×).
-    public static let recordingZoomPresets: [Double] = [1.5, 2.0, 3.0, 5.0, 8.0, 10.0]
+    public static let recordingZoomPresets: [Double] = [1.5, 2.0, 2.5, 3.0, 5.0, 8.0, 10.0]
+
+    /// A saved scale can be between presets. Keep it selectable until the user chooses a new one.
+    package static func recordingZoomPresets(including current: Double) -> [Double] {
+        let scale = clampedRecordingZoom(current)
+        guard !recordingZoomPresets.contains(scale) else { return recordingZoomPresets }
+        return (recordingZoomPresets + [scale]).sorted()
+    }
+
+    package static func recordingZoomLabel(_ scale: Double) -> String {
+        scale.formatted(.number.precision(.fractionLength(0...16))) + "×"
+    }
 
     public nonisolated static func clampedRecordingZoom(_ value: Double) -> Double {
         guard value.isFinite else { return 2.5 }
@@ -934,6 +975,26 @@ public final class SettingsStore {
         }
     }
 
+    private static func cardButtons(in defaults: UserDefaults) -> ItemLayout {
+        ItemLayout(
+            order: defaults.stringArray(forKey: Key.quickAccessButtonsOrder) ?? [],
+            hidden: Set(defaults.stringArray(forKey: Key.quickAccessButtonsHidden) ?? []),
+            shown: Set(defaults.stringArray(forKey: Key.quickAccessButtonsShown) ?? [])
+        )
+    }
+
+    /// Where each button of a Quick Access card was put, spot by spot (Settings › Quick Access › Customize Buttons…); nil
+    /// while none was, and the card lays `quickAccessButtons` out itself.
+    public var quickAccessSpots: CardSpots? {
+        didSet {
+            if let quickAccessSpots {
+                defaults.set(quickAccessSpots.rawValues, forKey: Key.quickAccessSpots.rawValue)
+            } else {
+                defaults.removeObject(forKey: Key.quickAccessSpots)
+            }
+        }
+    }
+
     /// The Quick Access settings together, as the cards read them.
     public var quickAccessPreferences: QuickAccessPreferences {
         QuickAccessPreferences(
@@ -941,15 +1002,14 @@ public final class SettingsStore {
             autoHidesAtEdge: quickAccessAutoHidesAtEdge,
             closeAfter: quickAccessCloseAfter, closeAction: quickAccessCloseAction,
             closesAfterAction: quickAccessClosesAfterAction, deletesImmediately: deletesCapturesImmediately,
-            undoTime: quickAccessUndoTime, buttons: quickAccessButtons
+            undoTime: quickAccessUndoTime, buttons: quickAccessButtons, spots: quickAccessSpots
         )
     }
 
     @ObservationIgnored private let defaults: UserDefaults
 
-    public init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        let registered: [Key: Any] = [
+    private static var registeredDefaults: [Key: Any] {
+        [
             .showMenuBarIcon: true,
             .launcherTileOrder: [String](),
             .launcherHiddenTiles: [String](),
@@ -1004,9 +1064,11 @@ public final class SettingsStore {
             .screenshotShowsCursor: false,
             .captureLoupeStyle: Default.captureLoupeStyle.rawValue,
             .captureLoupeSize: Default.captureLoupeSize.rawValue,
+            .captureGuideLines: Default.captureGuideLines.rawValue,
             .shortcutHints: Default.shortcutHints.rawValue,
             .areaShape: Default.areaShape,
             .snapSelectionToText: false,
+            .snapSelectionToElements: false,
             .showsCodesInSelection: true,
             .allInOneRemembersArea: false,
             .allInOneToolbarOrder: [String](),
@@ -1047,6 +1109,7 @@ public final class SettingsStore {
             .recordingMicrophoneID: Default.recordingMicrophoneID,
             .recordingIsolatesVoice: false,
             .recordingShowsControls: true,
+            .recordingTimerOpensMenu: false,
             .recordingCamera: false,
             .recordingCameraID: Default.recordingCameraID,
             .recordingCameraShape: Default.recordingCameraStyle.shape.rawValue,
@@ -1090,7 +1153,11 @@ public final class SettingsStore {
             .quickAccessButtonsHidden: [String](),
             .quickAccessButtonsShown: [String](),
         ]
-        defaults.register(defaults: Dictionary(uniqueKeysWithValues: registered.map { ($0.key.rawValue, $0.value) }))
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        defaults.register(defaults: Dictionary(uniqueKeysWithValues: Self.registeredDefaults.map { ($0.key.rawValue, $0.value) }))
         showMenuBarIcon = defaults.bool(forKey: Key.showMenuBarIcon)
         launcherTiles = LauncherTileLayout(
             order: defaults.stringArray(forKey: Key.launcherTileOrder) ?? [],
@@ -1112,13 +1179,13 @@ public final class SettingsStore {
             ?? URL.desktopDirectory
         freezeScreen = defaults.bool(forKey: Key.freezeScreen)
         screenshotShowsCursor = defaults.bool(forKey: Key.screenshotShowsCursor)
-        captureLoupeStyle = defaults.string(forKey: Key.captureLoupeStyle).flatMap(CaptureLoupeStyle.init(rawValue:)) ?? Default.captureLoupeStyle
-        captureLoupeSize = defaults.string(forKey: Key.captureLoupeSize).flatMap(CaptureLoupeSize.init(rawValue:)) ?? Default.captureLoupeSize
+        (captureLoupeStyle, captureLoupeSize, captureLoupeLook, captureGuideLines) = Self.magnifierSettings(in: defaults)
         shortcutHints = defaults.string(forKey: Key.shortcutHints).flatMap(ShortcutHints.init(rawValue:)) ?? Default.shortcutHints
         // Only a shape the picker lists is kept; anything else, a square included, is a square.
         let shape = defaults.string(forKey: Key.areaShape) ?? Default.areaShape
         areaShape = AspectRatio.presets.dropFirst().contains { $0.label == shape } ? shape : Default.areaShape
         snapSelectionToText = defaults.bool(forKey: Key.snapSelectionToText)
+        snapSelectionToElements = defaults.bool(forKey: Key.snapSelectionToElements)
         showsCodesInSelection = defaults.bool(forKey: Key.showsCodesInSelection)
         let delay = defaults.integer(forKey: Key.selfTimerDelay)
         selfTimerDelay = Self.selfTimerDelays.contains(delay) ? delay : Default.selfTimerDelay
@@ -1149,6 +1216,9 @@ public final class SettingsStore {
         recordingMicrophoneID = defaults.string(forKey: Key.recordingMicrophoneID) ?? Default.recordingMicrophoneID
         recordingIsolatesVoice = defaults.bool(forKey: Key.recordingIsolatesVoice)
         recordingShowsControls = defaults.bool(forKey: Key.recordingShowsControls)
+        recordingTimerOpensMenu = defaults.bool(forKey: Key.recordingTimerOpensMenu)
+        recordingCaptions = defaults.data(forKey: Key.recordingCaptions)
+            .flatMap { try? JSONDecoder().decode(RecordingCaptionSettings.self, from: $0) } ?? RecordingCaptionSettings()
         recordingCamera = defaults.bool(forKey: Key.recordingCamera)
         recordingCameraID = defaults.string(forKey: Key.recordingCameraID) ?? Default.recordingCameraID
         recordingCameraStyle = CameraStyle(
@@ -1227,11 +1297,8 @@ public final class SettingsStore {
         deletesCapturesImmediately = defaults.bool(forKey: Key.deletesCapturesImmediately)
         let undoTime = defaults.object(forKey: Key.quickAccessUndoTime) as? Int
         quickAccessUndoTime = undoTime.flatMap { Self.quickAccessUndoTimes.contains($0) ? $0 : nil } ?? Default.quickAccessUndoTime
-        quickAccessButtons = ItemLayout(
-            order: defaults.stringArray(forKey: Key.quickAccessButtonsOrder) ?? [],
-            hidden: Set(defaults.stringArray(forKey: Key.quickAccessButtonsHidden) ?? []),
-            shown: Set(defaults.stringArray(forKey: Key.quickAccessButtonsShown) ?? [])
-        )
+        quickAccessButtons = Self.cardButtons(in: defaults)
+        quickAccessSpots = (defaults.dictionary(forKey: Key.quickAccessSpots.rawValue) as? [String: String]).map(CardSpots.init(rawValues:))
         copyAfterCapture = defaults.bool(forKey: Key.copyAfterCapture)
         uploadAfterCapture = defaults.bool(forKey: Key.uploadAfterCapture)
         copyLinkAfterUpload = defaults.bool(forKey: Key.copyLinkAfterUpload)
@@ -1284,13 +1351,10 @@ public final class SettingsStore {
         hidesDesktopIconsWhileCapturing = defaults.bool(forKey: Key.hidesDesktopIconsWhileCapturing)
     }
 
-    /// Puts every choice back as a new install has it, as Settings › General › Reset does. What the app keeps rather
-    /// than chooses stays: the next `{counter}` number (a file saved under a number already taken would replace
-    /// it), whether the desktop icons are hidden (a cover window shows that, which the menu bar's toggle shows and
-    /// hides together with it), the apps allowed to send commands, which the Automation pane manages one by one, and
-    /// whether usage data is sent, so a reset never turns it back on for someone who turned it off. The area All-In-One
-    /// last took goes with remembering it, which a new install has off. Shortcuts, destinations, the cloud model, and the
-    /// language are kept elsewhere and stay too.
+    /// Settings › General › Reset preserves the file counter, desktop icon visibility, approved automation
+    /// callers, usage reporting choice and history retention policy. Turning off Remember Area clears the
+    /// last All-In-One area. Shortcuts, destinations, language and saved cloud models live elsewhere and
+    /// stay available. The choice of translation model resets.
     public func resetToDefaults() {
         let kept: Set<Key> = [.nextFileNumber, .allInOneArea, .hidesDesktopIcons, .approvedAutomationCallers, .sendsUsageData, .historyRetention]
         for key in Key.allCases where !kept.contains(key) {
@@ -1351,15 +1415,7 @@ public final class SettingsStore {
         formulaDelimiter = fresh.formulaDelimiter
         modelPackMirrorURL = fresh.modelPackMirrorURL
         hidesDesktopIconsWhileCapturing = fresh.hidesDesktopIconsWhileCapturing
-        freezeScreen = fresh.freezeScreen
-        screenshotShowsCursor = fresh.screenshotShowsCursor
-        captureLoupeStyle = fresh.captureLoupeStyle
-        captureLoupeSize = fresh.captureLoupeSize
-        shortcutHints = fresh.shortcutHints
-        areaShape = fresh.areaShape
-        snapSelectionToText = fresh.snapSelectionToText
-        showsCodesInSelection = fresh.showsCodesInSelection
-        selfTimerDelay = fresh.selfTimerDelay
+        resetSelectionSettings(from: fresh)
         pinCornerRadius = fresh.pinCornerRadius
         pinShadow = fresh.pinShadow
         pinBorder = fresh.pinBorder
@@ -1385,6 +1441,8 @@ public final class SettingsStore {
         recordingMicrophoneID = fresh.recordingMicrophoneID
         recordingIsolatesVoice = fresh.recordingIsolatesVoice
         recordingShowsControls = fresh.recordingShowsControls
+        recordingTimerOpensMenu = fresh.recordingTimerOpensMenu
+        recordingCaptions = fresh.recordingCaptions
         recordingShowsKeystrokes = fresh.recordingShowsKeystrokes
         recordingKeystrokeMode = fresh.recordingKeystrokeMode
         recordingKeepsKeysForStudio = fresh.recordingKeepsKeysForStudio
@@ -1425,6 +1483,10 @@ public final class SettingsStore {
         recordingsHideMenuBar = fresh.recordingsHideMenuBar
         recordingsHideDock = fresh.recordingsHideDock
         lastCaptureMethod = fresh.lastCaptureMethod
+        resetQuickAccessSettings(from: fresh)
+    }
+
+    private func resetQuickAccessSettings(from fresh: SettingsStore) {
         quickAccessCorner = fresh.quickAccessCorner
         quickAccessSize = fresh.quickAccessSize
         quickAccessOffset = fresh.quickAccessOffset
@@ -1436,6 +1498,31 @@ public final class SettingsStore {
         deletesCapturesImmediately = fresh.deletesCapturesImmediately
         quickAccessUndoTime = fresh.quickAccessUndoTime
         quickAccessButtons = fresh.quickAccessButtons
+        quickAccessSpots = fresh.quickAccessSpots
+    }
+
+    private func resetSelectionSettings(from fresh: SettingsStore) {
+        freezeScreen = fresh.freezeScreen
+        screenshotShowsCursor = fresh.screenshotShowsCursor
+        captureLoupeStyle = fresh.captureLoupeStyle
+        captureLoupeSize = fresh.captureLoupeSize
+        captureLoupeLook = fresh.captureLoupeLook
+        captureGuideLines = fresh.captureGuideLines
+        shortcutHints = fresh.shortcutHints
+        areaShape = fresh.areaShape
+        snapSelectionToText = fresh.snapSelectionToText
+        snapSelectionToElements = fresh.snapSelectionToElements
+        showsCodesInSelection = fresh.showsCodesInSelection
+        selfTimerDelay = fresh.selfTimerDelay
+    }
+
+    private static func magnifierSettings(in defaults: UserDefaults) -> (CaptureLoupeStyle, CaptureLoupeSize, CaptureLoupeLook, CaptureGuideLines) {
+        let style = defaults.string(forKey: Key.captureLoupeStyle).flatMap(CaptureLoupeStyle.init(rawValue:)) ?? Default.captureLoupeStyle
+        let size = defaults.string(forKey: Key.captureLoupeSize).flatMap(CaptureLoupeSize.init(rawValue:)) ?? Default.captureLoupeSize
+        let look = defaults.data(forKey: Key.captureLoupeLook)
+            .flatMap { try? JSONDecoder().decode(CaptureLoupeLook.self, from: $0) } ?? CaptureLoupeLook()
+        let guides = defaults.string(forKey: Key.captureGuideLines).flatMap(CaptureGuideLines.init(rawValue:)) ?? Default.captureGuideLines
+        return (style, size, look, guides)
     }
 
     /// A recording's choice: its own once it has one, else the choice for screenshots as it stands now, kept from then
@@ -1463,6 +1550,7 @@ public final class SettingsStore {
         static let liveTranslationPlacement = LiveTranslationPlacement.replace
         static let captureLoupeStyle = CaptureLoupeStyle.magnified
         static let captureLoupeSize = CaptureLoupeSize.small
+        static let captureGuideLines = CaptureGuideLines.off
         static let shortcutHints = ShortcutHints.always
         /// A square.
         static let areaShape = ""
@@ -1523,9 +1611,12 @@ public final class SettingsStore {
         case screenshotShowsCursor
         case captureLoupeStyle
         case captureLoupeSize
+        case captureLoupeLook
+        case captureGuideLines
         case shortcutHints
         case areaShape
         case snapSelectionToText
+        case snapSelectionToElements
         case showsCodesInSelection
         case selfTimerDelay
         case pinCornerRadius
@@ -1553,6 +1644,8 @@ public final class SettingsStore {
         case recordingMicrophoneID
         case recordingIsolatesVoice
         case recordingShowsControls
+        case recordingTimerOpensMenu
+        case recordingCaptions
         case recordingCamera
         case recordingCameraID
         case recordingCameraShape
@@ -1616,6 +1709,7 @@ public final class SettingsStore {
         case quickAccessButtonsOrder
         case quickAccessButtonsHidden
         case quickAccessButtonsShown
+        case quickAccessSpots
         case uploadAfterCapture
         case copyLinkAfterUpload
         case saveAfterCapture

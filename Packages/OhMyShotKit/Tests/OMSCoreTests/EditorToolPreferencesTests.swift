@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import OMSCore
 
@@ -6,31 +7,28 @@ import Testing
 /// the tool last in hand in place.
 @MainActor
 struct EditorToolPreferencesTests {
-    private func defaults() throws -> (UserDefaults, String) {
-        let suite = "OMSCoreTests-\(UUID().uuidString)"
-        return (try #require(UserDefaults(suiteName: suite)), suite)
-    }
-
     @Test func markUpStartsWithSelectAndPutsToolsDownUntilChosen() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorToolPreferences(defaults: defaults)
         #expect(preferences.inPlaceOpeningTool == .tool(.select))
-        #expect(!preferences.keepsToolsInHand)
+        #expect(!preferences.keepsToolsInHand && !preferences.closesAfterCopyOrSave && !preferences.replacesSavedCopy)
         #expect(preferences.lastInPlaceTool == nil)
         #expect(preferences.inPlaceStartingTool == .select)
     }
 
     @Test func theChoicesAreKept() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorToolPreferences(defaults: defaults)
         preferences.inPlaceOpeningTool = .tool(.highlightBox)
         preferences.keepsToolsInHand = true
+        preferences.closesAfterCopyOrSave = true
+        preferences.replacesSavedCopy = true
         preferences.lastInPlaceTool = .counter
         let reopened = EditorToolPreferences(defaults: defaults)
         #expect(reopened.inPlaceOpeningTool == .tool(.highlightBox))
-        #expect(reopened.keepsToolsInHand)
+        #expect(reopened.keepsToolsInHand && reopened.closesAfterCopyOrSave && reopened.replacesSavedCopy)
         #expect(reopened.lastInPlaceTool == .counter)
         #expect(reopened.inPlaceStartingTool == .highlightBox)
         reopened.inPlaceOpeningTool = .lastUsed
@@ -39,7 +37,7 @@ struct EditorToolPreferencesTests {
 
     /// Last tool used is the one last in hand in place, and Select before there is one.
     @Test func lastToolUsedStartsWithTheToolLastPickedUp() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorToolPreferences(defaults: defaults)
         preferences.inPlaceOpeningTool = .lastUsed
@@ -53,7 +51,7 @@ struct EditorToolPreferencesTests {
 
     /// What was kept is read forgivingly: a tool in-place Mark Up doesn't offer, an action, or nonsense is the default.
     @Test func whatWasKeptIsReadForgivingly() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         for kept in ["crop", "background", "copy", "pickColor", "laser", ""] {
             defaults.set(kept, forKey: "annotation.inPlaceOpeningTool")
@@ -74,18 +72,22 @@ struct EditorToolPreferencesTests {
         #expect(offered.first == .select)
     }
 
-    /// Reset puts both choices back and leaves the tool last in hand, which the app keeps rather than chooses.
+    /// Reset leaves the last tool used in place available for Last Tool Used.
     @Test func restoringTheDefaultsLeavesTheToolLastPickedUp() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorToolPreferences(defaults: defaults)
         preferences.inPlaceOpeningTool = .lastUsed
         preferences.keepsToolsInHand = true
+        preferences.closesAfterCopyOrSave = true
+        preferences.replacesSavedCopy = true
         preferences.lastInPlaceTool = .arrow
         preferences.restoreDefaults()
         #expect(preferences.inPlaceOpeningTool == .default && !preferences.keepsToolsInHand)
         #expect(defaults.object(forKey: "annotation.inPlaceOpeningTool") == nil)
         #expect(defaults.object(forKey: "annotation.keepsToolsInHand") == nil)
+        #expect(!preferences.closesAfterCopyOrSave && defaults.object(forKey: "annotation.closesAfterCopyOrSave") == nil)
+        #expect(!preferences.replacesSavedCopy && defaults.object(forKey: "annotation.replacesSavedCopy") == nil)
         let reopened = EditorToolPreferences(defaults: defaults)
         #expect(reopened.inPlaceOpeningTool == .default && !reopened.keepsToolsInHand)
         #expect(reopened.lastInPlaceTool == .arrow)
@@ -93,23 +95,24 @@ struct EditorToolPreferencesTests {
 
     /// A choice changing is announced once; the tool last in hand, or a choice set to what it was, is not.
     @Test func everyChangeOfAChoiceIsAnnounced() throws {
-        let (defaults, suite) = try defaults()
+        let (defaults, suite) = try makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = EditorToolPreferences(defaults: defaults)
-        let posts = Posts()
-        let observer = NotificationCenter.default.addObserver(forName: EditorToolPreferences.didChange, object: preferences, queue: nil) { _ in posts.count += 1 }
+        let posts = Mutex(0)
+        let observer = NotificationCenter.default.addObserver(forName: EditorToolPreferences.didChange, object: preferences, queue: nil) { _ in
+            posts.withLock { $0 += 1 }
+        }
         defer { NotificationCenter.default.removeObserver(observer) }
         preferences.keepsToolsInHand = true
         preferences.keepsToolsInHand = true
         preferences.inPlaceOpeningTool = .lastUsed
+        preferences.closesAfterCopyOrSave = true
+        preferences.closesAfterCopyOrSave = true
+        preferences.replacesSavedCopy = true
+        preferences.replacesSavedCopy = true
         preferences.lastInPlaceTool = .pen
-        #expect(posts.count == 2)
+        #expect(posts.withLock { $0 } == 4)
         preferences.restoreDefaults()
-        #expect(posts.count == 4)
+        #expect(posts.withLock { $0 } == 8)
     }
-}
-
-/// Counts what an observer saw, from wherever it is told.
-private final class Posts: @unchecked Sendable {
-    var count = 0
 }

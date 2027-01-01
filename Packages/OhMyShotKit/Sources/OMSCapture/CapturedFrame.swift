@@ -84,19 +84,43 @@ public struct CapturedFrame: Sendable {
         cropped(to: rect, mappedFrom: frame, pixelsPerPoint: pixelsPerPoint)
     }
 
-    /// Crops an image whose pixels map to `imageFrame` rather than `frame`, such as a native window capture
-    /// whose image also contains shadow pixels beyond the window's bounds.
-    public func cropped(to rect: CGRect, mappedFrom imageFrame: CGRect, pixelsPerPoint scale: CGFloat) -> CapturedFrame? {
+    /// A cross-display selection can start or end partway through a coarser pixel.
+    /// Keep every touched source pixel at its native position. The stitcher's canvas clips
+    /// the extra fraction, leaving no transparent row or column at the selection's edges.
+    func croppedForStitching(to rect: CGRect) -> CapturedFrame? {
+        let requested = rect.standardized
+        let area = requested.intersection(frame)
+        let scale = pixelsPerPoint
+        guard !area.isEmpty, scale.isFinite, scale > 0 else { return nil }
+        if area == requested, min(area.width, area.height) * scale >= 1 { return cropped(to: area) }
+        let left = ((area.minX - frame.minX) * scale).rounded(.down)
+        let right = ((area.maxX - frame.minX) * scale).rounded(.up)
+        let top = ((frame.maxY - area.maxY) * scale).rounded(.down)
+        let bottom = ((frame.maxY - area.minY) * scale).rounded(.up)
+        return cropped(to: CGRect(
+            x: frame.minX + left / scale, y: frame.maxY - bottom / scale,
+            width: (right - left) / scale, height: (bottom - top) / scale
+        ))
+    }
+
+    /// Round each global edge to its nearest pixel, flipping Y about the top of the mapped image.
+    private nonisolated static func pixelRect(_ rect: CGRect, in imageFrame: CGRect, scale: CGFloat, bitmap: CGRect) -> CGRect? {
         let area = rect.standardized.intersection(imageFrame)
-        guard scale > 0, !area.isNull, area.width > 0, area.height > 0 else { return nil }
-        // Global space is y up; the image is y down from the capture's top-left corner.
+        guard scale.isFinite, scale > 0, !area.isEmpty else { return nil }
         let minX = ((area.minX - imageFrame.minX) * scale).rounded()
         let maxX = ((area.maxX - imageFrame.minX) * scale).rounded()
         let minY = ((imageFrame.maxY - area.maxY) * scale).rounded()
         let maxY = ((imageFrame.maxY - area.minY) * scale).rounded()
-        let pixels = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard !pixels.isNull, pixels.width >= 1, pixels.height >= 1, let part = image.cropping(to: pixels) else { return nil }
+        let pixels = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).intersection(bitmap)
+        return pixels.width >= 1 && pixels.height >= 1 ? pixels : nil
+    }
+
+    /// Crops an image whose pixels map to `imageFrame` rather than `frame`, such as a native window capture
+    /// whose image also contains shadow pixels beyond the window's bounds.
+    public func cropped(to rect: CGRect, mappedFrom imageFrame: CGRect, pixelsPerPoint scale: CGFloat) -> CapturedFrame? {
+        let bitmap = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        guard let pixels = Self.pixelRect(rect, in: imageFrame, scale: scale, bitmap: bitmap),
+              let part = image.cropping(to: pixels) else { return nil }
         // Drawn into a bitmap of its own in the capture's color space, so the pixels stay as they were.
         let space = Self.bitmapSpace(of: image)
         guard let context = CGContext(
@@ -140,6 +164,12 @@ public struct CapturedFrame: Sendable {
         let scale = CGFloat(baseImage.width) / frame.width
         guard scale.isFinite, scale > 0 else { return nil }
         let bitmap = CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height)
+        func destination(_ rect: CGRect) -> CGRect {
+            CGRect(
+                x: (rect.minX - frame.minX) * scale, y: (rect.minY - frame.minY) * scale,
+                width: rect.width * scale, height: rect.height * scale
+            )
+        }
         guard let context = CGContext(
             data: nil, width: baseImage.width, height: baseImage.height,
             bitsPerComponent: baseImage.bitsPerComponent, bytesPerRow: 0,
@@ -168,39 +198,21 @@ public struct CapturedFrame: Sendable {
                     width: sourceRect.width / sourceScale,
                     height: sourceRect.height / sourceScale
                 )
-                let destination = CGRect(
-                    x: (sourceFrame.minX - frame.minX) * scale,
-                    y: (sourceFrame.minY - frame.minY) * scale,
-                    width: sourceFrame.width * scale,
-                    height: sourceFrame.height * scale
-                )
-                let clip = CGRect(
-                    x: (area.minX - frame.minX) * scale,
-                    y: (area.minY - frame.minY) * scale,
-                    width: area.width * scale,
-                    height: area.height * scale
-                ).intersection(bitmap)
+                let clip = destination(area).intersection(bitmap)
                 guard !clip.isNull, clip.width > 0, clip.height > 0 else { continue }
                 context.saveGState()
-                context.clip(to: bitmap)
                 context.clip(to: clip)
                 context.interpolationQuality = abs(sourceScale - scale) < 0.001 ? .none : .high
                 context.setBlendMode(snapshot.compositing == .replace ? .copy : .normal)
-                context.draw(source, in: destination)
+                context.draw(source, in: destination(sourceFrame))
                 context.restoreGState()
                 changed = true
             }
         }
         if let cursor, cursor.frame.intersects(frame) {
-            let destination = CGRect(
-                x: (cursor.frame.minX - frame.minX) * scale,
-                y: (cursor.frame.minY - frame.minY) * scale,
-                width: cursor.frame.width * scale,
-                height: cursor.frame.height * scale
-            )
             context.interpolationQuality = .high
             context.setBlendMode(.normal)
-            context.draw(cursor.image, in: destination)
+            context.draw(cursor.image, in: destination(cursor.frame))
             changed = true
         }
         return changed ? context.makeImage() : baseImage
@@ -212,18 +224,11 @@ public struct CapturedFrame: Sendable {
     /// when nothing in it has edges to fit to. Off the main actor: an area across a 6K display takes a while.
     nonisolated public func contentBounds(in rect: CGRect, tolerance: MeasureTolerance = .medium) -> CGRect? {
         let scale = pixelsPerPoint
-        let area = rect.standardized.intersection(frame)
-        guard !area.isNull, area.width > 0, area.height > 0 else { return nil }
         let whole = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        // Global space is y up; the image is y down from the capture's top-left corner.
-        let minX = ((area.minX - frame.minX) * scale).rounded()
-        let maxX = ((area.maxX - frame.minX) * scale).rounded()
-        let minY = ((frame.maxY - area.maxY) * scale).rounded()
-        let maxY = ((frame.maxY - area.minY) * scale).rounded()
-        let box = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY).intersection(whole)
+        guard let box = Self.pixelRect(rect, in: frame, scale: scale, bitmap: whole) else { return nil }
         // The detector looks up to ten pixels past an edge; what lies further out cannot change what it finds.
         let read = box.insetBy(dx: -16, dy: -16).intersection(whole)
-        guard !box.isNull, box.width >= 1, box.height >= 1, let part = image.cropping(to: read),
+        guard let part = image.cropping(to: read),
               let grid = PixelGrid(part, pixelsPerPoint: scale),
               let found = grid.contentBounds(in: box.offsetBy(dx: -read.minX, dy: -read.minY), tolerance: tolerance) else { return nil }
         let pixels = found.offsetBy(dx: read.minX, dy: read.minY)
@@ -240,7 +245,11 @@ public struct CapturedFrame: Sendable {
     public static func stitched(_ parts: [CapturedFrame], covering area: CGRect, pixelsPerPoint scale: CGFloat) -> CapturedFrame? {
         let width = Int((area.width * scale).rounded())
         let height = Int((area.height * scale).rounded())
-        guard let largest = parts.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }),
+        func coveredArea(_ part: CapturedFrame) -> CGFloat {
+            let covered = part.frame.intersection(area)
+            return covered.isEmpty ? 0 : covered.width * covered.height
+        }
+        guard let largest = parts.max(by: { coveredArea($0) < coveredArea($1) }),
               width > 0, height > 0 else { return nil }
         let spaces = parts.map { $0.image.colorSpace }
         let shared = spaces.allSatisfy { $0 == spaces[0] } ? spaces[0].flatMap { $0.model == .rgb ? $0 : nil } : nil

@@ -6,10 +6,6 @@ import Foundation
 struct CaptureDeletionWording {
     let immediately: Bool
 
-    init(immediately: Bool) {
-        self.immediately = immediately
-    }
-
     /// The command: a button's name, a menu item, a VoiceOver action.
     var action: String {
         immediately ? String(localized: "Delete", bundle: .module) : String(localized: "Move to Trash", bundle: .module)
@@ -18,6 +14,20 @@ struct CaptureDeletionWording {
     /// What has happened, while Undo can still bring the capture back.
     var done: String {
         immediately ? String(localized: "Deleted", bundle: .module) : String(localized: "Moved to Trash", bundle: .module)
+    }
+
+    func action(including name: String?) -> String {
+        guard let name else { return action }
+        return immediately
+            ? String(localized: "Delete Capture and “\(name)”", bundle: .module)
+            : String(localized: "Move Capture and “\(name)” to Trash", bundle: .module)
+    }
+
+    func done(including name: String?) -> String {
+        guard let name else { return done }
+        return immediately
+            ? String(localized: "Deleted capture and “\(name)”", bundle: .module)
+            : String(localized: "Moved capture and “\(name)” to Trash", bundle: .module)
     }
 
     /// The command failed.

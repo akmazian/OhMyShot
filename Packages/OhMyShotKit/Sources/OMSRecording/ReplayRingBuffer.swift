@@ -28,6 +28,10 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         public let videoSampleCount: Int
         /// Whether at least one video frame has been captured.
         public let hasVideo: Bool
+        /// The caller knows which tracks the stream requested. A quiet room
+        /// still supplies audio chunks, unlike a disconnected microphone.
+        public var microphoneStalled = false
+        public var systemAudioStalled = false
     }
 
     public struct ExportOutcome: Equatable, Sendable {
@@ -37,6 +41,8 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         public let audioTracks: [RecordingWriter.Track]
         /// Duration of the exported clip in seconds.
         public let duration: TimeInterval
+        /// An included track stopped producing samples, then resumed within this clip.
+        public private(set) var hadAudioInterruption = false
     }
 
     public enum ExportError: Error, Equatable {
@@ -81,6 +87,7 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         let duration: CMTime
         let systemAudio: [AudioChunk]
         let microphoneAudio: [AudioChunk]
+        let hadAudioInterruption: Bool
     }
 
     /// Per-display compressed video budget. The newest GOP is always kept so the ring stays decodable.
@@ -94,7 +101,7 @@ public final class ReplayRingBuffer: @unchecked Sendable {
 
     // Protected by `lock`.
     private var maxDurationStorage: TimeInterval
-    private var microphoneMutedStorage = false
+    private var microphoneMute = MicrophoneMute()
     private var startedAt: CMTime?
     private var lastFramePTS: CMTime?
     private var lastPixelBuffer: CVPixelBuffer?
@@ -103,6 +110,9 @@ public final class ReplayRingBuffer: @unchecked Sendable {
     private var systemAudio = AudioHistory()
     private var microphoneAudio = AudioHistory()
     private var microphoneLevel: Float = 0
+    private var consecutiveFailures = 0
+    private var failureStatus: OSStatus?
+    private var failureHandler: (@MainActor @Sendable (OSStatus) async -> Void)?
     private var closed = false
 
     // Serializes submissions with draining the encoder and taking a snapshot; callbacks only take `lock`.
@@ -125,6 +135,13 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         close()
     }
 
+    var encoderFailure: OSStatus? { lock.withLock { failureStatus } }
+
+    /// Installed before the capture stream submits its first frame.
+    func observeEncoderFailure(_ handler: @escaping @MainActor @Sendable (OSStatus) async -> Void) {
+        lock.withLock { failureHandler = handler }
+    }
+
     /// Current maximum rolling window in seconds; may be updated live without restarting the stream.
     public var maxDuration: TimeInterval {
         get { lock.withLock { maxDurationStorage } }
@@ -139,12 +156,18 @@ public final class ReplayRingBuffer: @unchecked Sendable {
 
     /// Whether incoming microphone buffers are muted live without restarting the stream.
     public var isMicrophoneMuted: Bool {
-        get { lock.withLock { microphoneMutedStorage } }
-        set {
-            lock.withLock {
-                microphoneMutedStorage = newValue
-                if newValue { microphoneLevel = 0 }
+        get { lock.withLock { microphoneMute.isMuted } }
+        set { setMicrophoneMuted(newValue, at: CMClockGetTime(CMClockGetHostTimeClock())) }
+    }
+
+    func setMicrophoneMuted(_ muted: Bool, at time: CMTime) {
+        lock.withLock {
+            guard muted != microphoneMute.isMuted else { return }
+            if muted {
+                microphoneAudio.noteGap(until: time.seconds, listeningSince: microphoneMute.resumedAt?.seconds ?? startedAt?.seconds)
+                microphoneLevel = 0
             }
+            microphoneMute.setMuted(muted, at: time)
         }
     }
 
@@ -157,12 +180,19 @@ public final class ReplayRingBuffer: @unchecked Sendable {
                 0
             }
             let count = video.samples.count
+            func stalled(_ audio: AudioHistory, resumedAt: Double? = nil) -> Bool {
+                guard let startedAt else { return false }
+                let last = max(startedAt.seconds, audio.latestEnd ?? 0, resumedAt ?? 0)
+                return now.seconds - last >= AudioWatch.stallAfter
+            }
             return Stats(
-                bufferedSeconds: available,
+                bufferedSeconds: failureStatus == nil ? available : 0,
                 maxDuration: maxDurationStorage,
                 estimatedBytes: video.bytes + systemAudio.bytes + microphoneAudio.bytes,
                 videoSampleCount: count,
-                hasVideo: count > 0 || lastPixelBuffer != nil
+                hasVideo: failureStatus == nil && (count > 0 || lastPixelBuffer != nil),
+                microphoneStalled: !microphoneMute.isMuted && stalled(microphoneAudio, resumedAt: microphoneMute.resumedAt?.seconds),
+                systemAudioStalled: stalled(systemAudio)
             )
         }
     }
@@ -170,10 +200,6 @@ public final class ReplayRingBuffer: @unchecked Sendable {
     /// Loudest microphone level since last read, normalized to `0...1`.
     public func takeMicrophoneLevel() -> Double {
         let rms = lock.withLock { () -> Float in
-            if microphoneMutedStorage {
-                microphoneLevel = 0
-                return 0
-            }
             let level = microphoneLevel
             microphoneLevel = 0
             return level
@@ -187,13 +213,8 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         encodeLock.lock()
         defer { encodeLock.unlock() }
         guard let session = compressionSession else { return }
-        let shouldEncode = lock.withLock { () -> Bool in
-            if let last = lastFramePTS, pts <= last { return false }
-            if startedAt == nil { startedAt = pts }
-            lastFramePTS = pts
-            lastPixelBuffer = pixelBuffer
-            latestSeconds = max(latestSeconds, pts.seconds)
-            return true
+        let shouldEncode = lock.withLock {
+            failureStatus == nil && (lastFramePTS.map { pts > $0 } ?? true)
         }
         guard shouldEncode else { return }
         let frameProperties: CFDictionary? = forceKeyFrame
@@ -207,15 +228,17 @@ public final class ReplayRingBuffer: @unchecked Sendable {
             frameProperties: frameProperties,
             infoFlagsOut: nil
         ) { [weak self] encodeStatus, infoFlags, sampleBuffer in
-            guard encodeStatus == noErr,
-                  !infoFlags.contains(.frameDropped),
-                  let sampleBuffer,
-                  let self
-            else { return }
-            self.storeEncodedVideo(sampleBuffer)
+            self?.receiveEncodedFrame(encodeStatus, infoFlags, sampleBuffer)
         }
-        if status != noErr {
-            Log.recording.error("Replay encoder rejected frame (status \(status, privacy: .public))")
+        guard status == noErr else { return receiveEncodedFrame(status, [], nil) }
+        lock.withLock {
+            guard failureStatus == nil else { return }
+            if startedAt == nil { startedAt = pts }
+            lastFramePTS = pts
+            // VideoToolbox is allowed to deliver the compressed sample before EncodeFrame returns.
+            let last = video.samples.last
+            lastPixelBuffer = last?.pts == pts && last?.isKeyFrame == true ? nil : pixelBuffer
+            latestSeconds = max(latestSeconds, pts.seconds)
         }
     }
 
@@ -231,14 +254,14 @@ public final class ReplayRingBuffer: @unchecked Sendable {
     /// Direct chunk ingestion helper (also used by headless unit tests).
     func appendAudioChunk(_ chunk: AudioChunk, to track: RecordingWriter.Track, rms: Float = 0) {
         lock.withLock {
-            guard !closed, chunk.pts.isNumeric, chunk.end > chunk.pts else { return }
+            guard !closed, failureStatus == nil, chunk.pts.isNumeric, chunk.end > chunk.pts else { return }
             switch track {
             case .systemAudio:
-                systemAudio.append(chunk)
+                systemAudio.append(chunk, listeningSince: startedAt?.seconds)
             case .microphone:
-                guard !microphoneMutedStorage else { return }
+                guard microphoneMute.permits(chunk.pts) else { return }
                 microphoneLevel = max(microphoneLevel, rms)
-                microphoneAudio.append(chunk)
+                microphoneAudio.append(chunk, listeningSince: microphoneMute.resumedAt?.seconds ?? startedAt?.seconds)
             }
             latestSeconds = max(latestSeconds, chunk.pts.seconds)
             trimLocked()
@@ -252,7 +275,8 @@ public final class ReplayRingBuffer: @unchecked Sendable {
 
     private func drainEncoderLocked() {
         if let compressionSession {
-            VTCompressionSessionCompleteFrames(compressionSession, untilPresentationTimeStamp: .invalid)
+            let status = VTCompressionSessionCompleteFrames(compressionSession, untilPresentationTimeStamp: .invalid)
+            if status != noErr { recordEncoderFailure(status) }
         }
     }
 
@@ -267,6 +291,7 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         }
         lock.withLock {
             closed = true
+            failureHandler = nil
             video = VideoHistory()
             systemAudio = AudioHistory()
             microphoneAudio = AudioHistory()
@@ -277,8 +302,8 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// Exports the most recent `requestedDuration` seconds (defaults to `maxDuration`) to `url` (a `.mov`)
-    /// without interrupting ongoing buffering.
+    /// Exports the `requestedDuration` seconds before `now` (defaults to `maxDuration`) to `url` (a `.mov`).
+    /// The live ring can already contain later samples when this task starts.
     @concurrent
     public func export(
         to url: URL,
@@ -288,17 +313,23 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         includeMicrophone: Bool = true
     ) async throws -> ExportOutcome {
         try Task.checkCancellation()
+        guard now.isNumeric else { throw ExportError.noFrames }
         let snapshot = try encodeLock.withLock {
             drainEncoderLocked()
             return try lock.withLock {
-                let end = max(lastFramePTS ?? now, now)
+                let end = now
                 let seconds = min(max(1, requestedDuration ?? maxDurationStorage), maxDurationStorage)
                 let windowStart = end - CMTime(seconds: seconds, preferredTimescale: 600)
-                let (source, base) = try selectVideoLocked(from: windowStart)
+                let (source, base) = try selectVideoLocked(from: windowStart, until: end)
+                // A keyframe can precede the requested clip. The finisher
+                // removes that lead-in, so it must not affect this decision.
+                let start = max(windowStart, base)
                 return ExportSnapshot(
                     video: source, baseTime: base, duration: max(format.frameInterval, end - base),
                     systemAudio: includeSystemAudio ? systemAudio.snapshot(from: base, until: end) : [],
-                    microphoneAudio: includeMicrophone ? microphoneAudio.snapshot(from: base, until: end) : []
+                    microphoneAudio: includeMicrophone ? microphoneAudio.snapshot(from: base, until: end) : [],
+                    hadAudioInterruption: (includeSystemAudio && systemAudio.includesGap(from: start, until: end))
+                        || (includeMicrophone && microphoneAudio.includesGap(from: start, until: end))
                 )
             }
         }
@@ -321,26 +352,17 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         writer.add(videoInput)
 
         var writtenTracks: [RecordingWriter.Track] = []
-        var systemInput: AVAssetWriterInput?
-        if let firstSystem = snapshot.systemAudio.first {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: RecordingAudio.settings(channels: firstSystem.channels))
+        func addAudio(_ first: AudioChunk?, track: RecordingWriter.Track) -> AVAssetWriterInput? {
+            guard let first else { return nil }
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: RecordingAudio.settings(channels: first.channels))
             input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) {
-                writer.add(input)
-                systemInput = input
-                writtenTracks.append(.systemAudio)
-            }
+            guard writer.canAdd(input) else { return nil }
+            writer.add(input)
+            writtenTracks.append(track)
+            return input
         }
-        var micInput: AVAssetWriterInput?
-        if let firstMic = snapshot.microphoneAudio.first {
-            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: RecordingAudio.settings(channels: firstMic.channels))
-            input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) {
-                writer.add(input)
-                micInput = input
-                writtenTracks.append(.microphone)
-            }
-        }
+        let systemInput = addAudio(snapshot.systemAudio.first, track: .systemAudio)
+        let micInput = addAudio(snapshot.microphoneAudio.first, track: .microphone)
 
         guard writer.startWriting() else {
             throw ExportError.writerFailed(writer.error.map { "\($0)" } ?? "startWriting failed")
@@ -348,11 +370,13 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         writer.startSession(atSourceTime: .zero)
 
         let videoFeeder = videoFeeder(samples, baseTime: baseTime, endTime: endTime, input: videoInput)
+        // A very short clip still shows one full video frame. Never extend the
+        // sound to that minimum duration past the user's Save command.
         let systemFeeder = systemInput.map {
-            Self.audioFeeder(snapshot.systemAudio, baseTime: baseTime, endTime: endTime, input: $0, label: "systemAudio")
+            Self.audioFeeder(snapshot.systemAudio, baseTime: baseTime, until: now, input: $0, label: "systemAudio")
         }
         let micFeeder = micInput.map {
-            Self.audioFeeder(snapshot.microphoneAudio, baseTime: baseTime, endTime: endTime, input: $0, label: "microphone")
+            Self.audioFeeder(snapshot.microphoneAudio, baseTime: baseTime, until: now, input: $0, label: "microphone")
         }
 
         do {
@@ -374,31 +398,32 @@ public final class ReplayRingBuffer: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
             throw ExportError.writerFailed(writer.error.map { "\($0)" } ?? "status \(writer.status.rawValue)")
         }
-        return ExportOutcome(url: url, audioTracks: writtenTracks, duration: endTime.seconds)
+        return ExportOutcome(url: url, audioTracks: writtenTracks, duration: endTime.seconds,
+                             hadAudioInterruption: snapshot.hadAudioInterruption)
     }
 
     // MARK: - Video Selection & Still-Screen Handling
 
-    private func selectVideoLocked(from windowStart: CMTime) throws -> (SnapshotVideo, CMTime) {
-        let samples = video.samples
-        guard let last = samples.last, last.pts > windowStart else {
+    private func selectVideoLocked(from windowStart: CMTime, until end: CMTime) throws -> (SnapshotVideo, CMTime) {
+        let past = video.samples.lowerBound { $0.pts >= end }
+        let samples = video.samples[..<past]
+        if samples.last.map({ $0.pts <= windowStart }) ?? true {
             let base = max(windowStart, startedAt ?? windowStart)
-            if let last = samples.last, last.isKeyFrame, last.pts == lastFramePTS {
-                return (.encoded([last]), base)
+            if let lastFramePTS, lastFramePTS < end, let lastPixelBuffer {
+                return (.still(lastPixelBuffer), base)
             }
-            guard let lastPixelBuffer else { throw ExportError.noFrames }
-            return (.still(lastPixelBuffer), base)
+            if let last = samples.last, last.isKeyFrame { return (.encoded([last]), base) }
+            // A newer raw frame can replace a still while saving. Decode the
+            // eligible frame from its original keyframe in that case.
         }
         let (before, after) = video.keyframes(around: windowStart)
-        if let before, after == nil || (windowStart - samples[before].pts).seconds <= 4 {
-            return (.encoded(Array(samples[before...])), samples[before].pts)
+        if let before {
+            // A dependent frame can stay on screen for minutes. Keep its whole GOP for decoding,
+            // including the sound across the gap. RecordingFinisher trims the pre-roll at presentation.
+            let base = before + 1 == after ? windowStart : samples[before].pts
+            return (.encoded(Array(samples[before...])), base)
         }
-        if let after {
-            if let before, before + 1 == after {
-                return (.encoded(Array(samples[before...])), windowStart)
-            }
-            return (.encoded(Array(samples[after...])), samples[after].pts)
-        }
+        if let after, after < past { return (.encoded(Array(samples[after...])), samples[after].pts) }
         throw ExportError.noFrames
     }
 
@@ -421,7 +446,8 @@ public final class ReplayRingBuffer: @unchecked Sendable {
             }
         }
         guard status == noErr else { throw ExportError.encoderUnavailable(status) }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        let completion = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        guard completion == noErr else { throw ExportError.encoderUnavailable(completion) }
         guard let sample = box.get(), let dataBuffer = CMSampleBufferGetDataBuffer(sample) else {
             throw ExportError.noFrames
         }
@@ -441,7 +467,7 @@ public final class ReplayRingBuffer: @unchecked Sendable {
             let duration = index < entries.count
                 ? entries[index].pts - baseTime - shifted
                 : max(frameInterval, endTime - shifted)
-            guard let sample = Self.retimed(entry.sample, to: shifted, duration: duration) else {
+            guard let sample = RecordingWriter.retimed(entry.sample, to: shifted, duration: duration) else {
                 throw ExportError.writerFailed("Could not retime replay video")
             }
             return sample
@@ -449,9 +475,9 @@ public final class ReplayRingBuffer: @unchecked Sendable {
     }
 
     private static func audioFeeder(
-        _ chunks: [AudioChunk], baseTime: CMTime, endTime: CMTime, input: AVAssetWriterInput, label: String
+        _ chunks: [AudioChunk], baseTime: CMTime, until end: CMTime, input: AVAssetWriterInput, label: String
     ) -> SampleFeeder {
-        var cursor = AudioCursor(chunks: chunks, baseTime: baseTime, end: baseTime + endTime)
+        var cursor = AudioCursor(chunks: chunks, baseTime: baseTime, end: end)
         return SampleFeeder(input: input, label: label) { try cursor.next() }
     }
 
@@ -476,11 +502,11 @@ public final class ReplayRingBuffer: @unchecked Sendable {
                 let chunk = chunks[index]
                 index += 1
                 let rate = CMTimeScale(chunk.sampleRate.rounded())
-                func offset(at time: CMTime) -> Int {
-                    Int((time - chunk.pts).convertScale(rate, method: .roundTowardPositiveInfinity).value)
-                }
-                let first = chunk.pts < lastEnd ? offset(at: lastEnd) : 0
-                let past = chunk.end > end ? min(chunk.frameCount, offset(at: end)) : chunk.frameCount
+                // Only complete PCM samples inside the requested interval.
+                let first = chunk.pts < lastEnd
+                    ? Int((lastEnd - chunk.pts).convertScale(rate, method: .roundTowardPositiveInfinity).value) : 0
+                let past = chunk.end > end
+                    ? min(chunk.frameCount, Int((end - chunk.pts).convertScale(rate, method: .roundTowardZero).value)) : chunk.frameCount
                 guard first < past else { continue }
                 let pts = chunk.pts + CMTime(value: Int64(first), timescale: rate)
                 var frames = past - first
@@ -513,21 +539,46 @@ public final class ReplayRingBuffer: @unchecked Sendable {
 
     // MARK: - Internal Ring Storage
 
-    private func storeEncodedVideo(_ sample: CMSampleBuffer) {
-        guard CMSampleBufferDataIsReady(sample),
-              let dataBuffer = CMSampleBufferGetDataBuffer(sample)
-        else { return }
+    func receiveEncodedFrame(_ status: OSStatus, _ flags: VTEncodeInfoFlags, _ sample: CMSampleBuffer?) {
+        guard status == noErr, !flags.contains(.frameDropped), let sample,
+              CMSampleBufferDataIsReady(sample), sample.presentationTimeStamp.isNumeric,
+              let dataBuffer = CMSampleBufferGetDataBuffer(sample), CMBlockBufferGetDataLength(dataBuffer) > 0
+        else { return recordEncoderFailure(status) }
         let pts = sample.presentationTimeStamp
-        guard pts.isNumeric else { return }
         let bytes = CMBlockBufferGetDataLength(dataBuffer)
         let isKeyFrame = Self.isSyncFrame(sample)
         let entry = VideoEntry(sample: sample, pts: pts, isKeyFrame: isKeyFrame, byteCount: bytes)
         lock.withLock {
             guard !closed else { return }
+            consecutiveFailures = 0
             video.append(entry)
             if isKeyFrame, pts == lastFramePTS { lastPixelBuffer = nil }
             trimLocked()
         }
+    }
+
+    private static func isTerminal(_ status: OSStatus) -> Bool {
+        switch status {
+        case kVTInvalidSessionErr, kVTSessionMalfunctionErr, kVTVideoEncoderMalfunctionErr,
+             kVTVideoEncoderAuthorizationErr, kVTCouldNotFindVideoEncoderErr: true
+        default: false
+        }
+    }
+
+    private func recordEncoderFailure(_ status: OSStatus) {
+        let error = status == noErr ? kVTVideoEncoderMalfunctionErr : status
+        let handler = lock.withLock { () -> (@MainActor @Sendable (OSStatus) async -> Void)? in
+            guard !closed, failureStatus == nil else { return nil }
+            consecutiveFailures += 1
+            // Allow isolated rejections and a short burst of dropped frames under load.
+            let limit = status == noErr ? max(3, format.framesPerSecond) : 3
+            guard Self.isTerminal(status) || consecutiveFailures >= limit else { return nil }
+            failureStatus = error
+            defer { failureHandler = nil }
+            return failureHandler
+        }
+        // Callbacks can run inline under encodeLock. Never tear down a stream on the encoder's stack.
+        if let handler { Task { await handler(error) } }
     }
 
     private func trimLocked() {
@@ -540,32 +591,20 @@ public final class ReplayRingBuffer: @unchecked Sendable {
     // MARK: - Hardware VideoToolbox & Media Utilities
 
     private static func makeCompressionSession(for format: RecordingFormat) throws -> VTCompressionSession {
-        let codecType: CMVideoCodecType = switch format.codec {
-        case .h264: kCMVideoCodecType_H264
-        case .hevc: kCMVideoCodecType_HEVC
-        }
-        let spec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
-        ]
-        var created: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
-            allocator: nil,
-            width: Int32(format.width),
-            height: Int32(format.height),
-            codecType: codecType,
-            encoderSpecification: spec as CFDictionary,
-            imageBufferAttributes: nil,
-            compressedDataAllocator: nil,
-            outputCallback: nil,
-            refcon: nil,
-            compressionSessionOut: &created
-        )
+        let (status, created) = ScreenVideoEncoder.makeCompressionSession(format)
         guard status == noErr, let session = created else {
             throw ExportError.encoderUnavailable(status)
         }
+        // Ring order and whole-GOP eviction depend on these two settings. Other tuning is optional.
+        let required = VTSessionSetProperties(session, propertyDictionary: [
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2.0
+        ] as CFDictionary)
+        guard required == noErr else {
+            VTCompressionSessionInvalidate(session)
+            throw ExportError.encoderUnavailable(required)
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 2.0))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: format.framesPerSecond))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: format.quality))
         let profileLevel: CFString = switch format.codec {
@@ -576,22 +615,20 @@ public final class ReplayRingBuffer: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-        VTCompressionSessionPrepareToEncodeFrames(session)
+        let prepared = VTCompressionSessionPrepareToEncodeFrames(session)
+        if isTerminal(prepared) {
+            VTCompressionSessionInvalidate(session)
+            throw ExportError.encoderUnavailable(prepared)
+        } else if prepared != noErr {
+            // Preallocation is optional. The encoder can retry allocation on its first frame.
+            Log.recording.notice("Replay encoder will prepare on first use (status \(prepared, privacy: .public))")
+        }
         return session
     }
 
     static func isSyncFrame(_ sample: CMSampleBuffer) -> Bool {
         // An absent NotSync flag denotes a keyframe.
         (sample.sampleAttachments.first?[.notSync] as? Bool) != true
-    }
-
-    private static func retimed(_ sample: CMSampleBuffer, to time: CMTime, duration: CMTime) -> CMSampleBuffer? {
-        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
-        var copy: CMSampleBuffer?
-        let status = CMSampleBufferCreateCopyWithNewTiming(
-            allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &copy
-        )
-        return status == noErr ? copy : nil
     }
 
     // MARK: - Audio Conversion (PCM -> Compact Int16 Interleaved)

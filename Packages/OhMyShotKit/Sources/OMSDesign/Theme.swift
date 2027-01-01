@@ -38,7 +38,7 @@ public enum Theme {
         /// Captured pixels across the lens (8 points per pixel).
         public static let pixelsAcross = 15
         public static let offset: CGFloat = 22
-        public static let rimWidth: CGFloat = 3
+        public static let squareRadius: CGFloat = 12
     }
 
     /// The checkerboard that shows transparent room on screen, never in an export: under a clear background in the
@@ -129,8 +129,8 @@ public enum Theme {
     /// takes no hue from here otherwise.
     public enum Brand {
         /// The app icon's ground, which is the Ocean background fill: top-left to bottom-right.
-        public static let groundStart: UInt32 = 0x5E9CF5
-        public static let groundEnd: UInt32 = 0x37CDBE
+        public static let groundStart: UInt32 = MediaBackdropGradient.oceanStart
+        public static let groundEnd: UInt32 = MediaBackdropGradient.oceanEnd
         /// The wordmark's ink on a light ground, and what stands beside it there.
         public static let ink: UInt32 = 0x1D1D1F
 

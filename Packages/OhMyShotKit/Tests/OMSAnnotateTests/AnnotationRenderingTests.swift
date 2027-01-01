@@ -3,6 +3,19 @@ import Foundation
 import Testing
 @testable import OMSAnnotate
 
+/// Sample one top-left-origin sRGB pixel without copying a whole scrolling capture.
+func pixel(_ image: CGImage, _ x: Int, _ y: Int) -> (red: UInt8, green: UInt8, blue: UInt8, alpha: UInt8) {
+    var bytes = [UInt8](repeating: 0, count: 4)
+    bytes.withUnsafeMutableBytes { raw in
+        let context = CGContext(
+            data: raw.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.draw(image, in: CGRect(x: -x, y: -(image.height - 1 - y), width: image.width, height: image.height))
+    }
+    return (bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
 /// Pixels of a rendered image, top-left origin, in sRGB.
 struct Pixels {
     let width: Int
@@ -121,7 +134,8 @@ struct AnnotationRenderingTests {
         }
     }
 
-    private func render(_ items: [Annotation], scale: CGFloat = 1, canvas: CGRect? = nil, base: CGImage = makeBase()) -> Pixels {
+    private func render(_ items: [Annotation], scale: CGFloat = 1, canvas: CGRect? = nil) -> Pixels {
+        let base = makeBase()
         var document = AnnotationDocument(pixelSize: CGSize(width: base.width, height: base.height), scale: scale, items: items)
         if let canvas { document.canvas = canvas }
         return Pixels(AnnotationRenderer.flatten(document, base: base)!)
@@ -193,25 +207,17 @@ struct AnnotationRenderingTests {
         #expect(abs(above - below) < 120)
     }
 
-    @Test func aCropKeepsOnlyTheCanvas() {
-        let image = AnnotationRenderer.flatten({
-            var document = AnnotationDocument(pixelSize: CGSize(width: 200, height: 100), scale: 1)
-            document.canvas = CGRect(x: 10, y: 35, width: 50, height: 30)
-            return document
-        }(), base: makeBase())!
-        #expect(image.width == 50 && image.height == 30)
-        let pixels = Pixels(image)
+    @Test func aCropKeepsOnlyTheCanvas() throws {
+        let pixels = render([], canvas: CGRect(x: 10, y: 35, width: 50, height: 30))
+        try #require(pixels.width == 50 && pixels.height == 30)
         // Rows 35–39 of the capture are white, 40–59 black.
         #expect(pixels[0, 0].r > 250)
         #expect(pixels[0, 10].r < 5)
     }
 
-    @Test func canvasBeyondTheCaptureTakesItsEdgeColor() {
-        var document = AnnotationDocument(pixelSize: CGSize(width: 200, height: 100), scale: 1)
-        document.canvas = CGRect(x: -20, y: 0, width: 220, height: 100)
-        let image = AnnotationRenderer.flatten(document, base: makeBase())!
-        let pixels = Pixels(image)
-        #expect(image.width == 220)
+    @Test func canvasBeyondTheCaptureTakesItsEdgeColor() throws {
+        let pixels = render([], canvas: CGRect(x: -20, y: 0, width: 220, height: 100))
+        try #require(pixels.width == 220 && pixels.height == 100)
         // The capture's edge is white: the canvas added beside it is too, never a clear sliver.
         #expect(pixels[5, 10].a == 255 && pixels[5, 10].r == 255)
         #expect(pixels[25, 10].a == 255)
@@ -278,5 +284,46 @@ struct AnnotationRenderingTests {
         // 16 + 3 × 4 = 28 pt across: the disc's edge is red, its middle carries the white "1".
         #expect(pixels[50 - 12, 25].g < 80)
         #expect(item.bounds(scale: 1).width == 28)
+    }
+
+    @Test(arguments: [Arrow.Head.classic, .tapered, .double])
+    func anArrowsBodyReachesIntoItsHead(head: Arrow.Head) throws {
+        let end = CGPoint(x: 1000, y: 1000)
+        for length in stride(from: CGFloat(150), through: 900, by: 150) {
+            for degrees in stride(from: CGFloat(0), to: 360, by: 30) {
+                for bend in [CGFloat(0), 0.1, -0.25] {
+                    let angle = degrees * .pi / 180
+                    let arrow = Arrow(
+                        start: CGPoint(x: end.x + length * cos(angle), y: end.y + length * sin(angle)), end: end,
+                        bend: length * bend, head: head
+                    )
+                    let outline = try #require(ArrowPath.outline(arrow, width: 12, scale: 2))
+                    let control = ArrowPath.control(start: arrow.start, end: end, bend: arrow.bend)
+                    // Include the opposite join on double-headed arrows.
+                    let gaps = (1..<200).filter {
+                        !outline.contains(ArrowPath.point(at: CGFloat($0) / 200, start: arrow.start, control: control, end: end))
+                    }
+                    #expect(gaps.isEmpty, "\(length) px at \(degrees)°, bend \(bend)")
+                }
+            }
+        }
+    }
+
+    @Test(arguments: [Arrow.Head.classic, .tapered, .double])
+    func aShortThickArrowKeepsItsPoint(head: Arrow.Head) throws {
+        for length in stride(from: CGFloat(4), through: 120, by: 1) {
+            let arrow = Arrow(start: .zero, end: CGPoint(x: length, y: 0), head: head)
+            let outline = try #require(ArrowPath.outline(arrow, width: 20, scale: 2))
+            #expect(outline.boundingBoxOfPath.maxX <= length + 0.01, "\(length) px")
+            if head == .double {
+                #expect(outline.boundingBoxOfPath.minX >= -0.01, "\(length) px")
+            }
+            if head != .tapered {
+                // Just outside the head's flank. A thick shaft used to swallow the point.
+                #expect(!outline.contains(CGPoint(x: length * 0.9, y: length * 0.08)), "\(length) px")
+            }
+            let gaps = (1..<200).filter { !outline.contains(CGPoint(x: length * CGFloat($0) / 200, y: 0)) }
+            #expect(gaps.isEmpty, "\(length) px")
+        }
     }
 }

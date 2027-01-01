@@ -4,20 +4,37 @@ import OMSDesign
 import QuartzCore
 
 extension OverlayView {
-    static func roundedWindowPaths(_ rects: [CGRect]) -> [CGPath] {
-        rects.filter { !$0.isNull && !$0.isEmpty }.map { CGPath.continuousRoundedRect($0, radius: 12) }
+    /// The shape of a window at `frame` as `display` shows it: the corners it is drawn with, cut square where the
+    /// display ends, in the display's own points, y up unless `flipped`. Nil when none of it is there.
+    static func windowPath(
+        _ frame: CGRect, radius: CGFloat = WindowCorners.usualRadius, on display: DisplayInfo, flipped: Bool = false
+    ) -> CGPath? {
+        let part = frame.intersection(display.frame)
+        guard !part.isNull, !part.isEmpty else { return nil }
+        func local(_ rect: CGRect) -> CGRect {
+            flipped ? AreaFrame.local(rect, on: display) : rect.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        }
+        let shape = CGPath.continuousRoundedRect(local(frame), radius: radius)
+        return part == frame ? shape : shape.intersection(CGPath(rect: local(part), transform: nil))
     }
 
-    static func roundedWindowPath(_ rects: [CGRect]) -> CGPath {
+    /// `radii` go with `frames` in order; a window without one has the usual corners.
+    static func windowPaths(_ frames: [CGRect], radii: [CGFloat] = [], on display: DisplayInfo, flipped: Bool = false) -> [CGPath] {
+        frames.enumerated().compactMap { index, frame in
+            windowPath(frame, radius: index < radii.count ? radii[index] : WindowCorners.usualRadius, on: display, flipped: flipped)
+        }
+    }
+
+    static func combinedPath(_ paths: [CGPath]) -> CGPath {
+        if paths.count == 1 { return paths[0] }
         let path = CGMutablePath()
-        for windowPath in roundedWindowPaths(rects) { path.addPath(windowPath) }
+        for windowPath in paths { path.addPath(windowPath) }
         return path
     }
 
     private func hideLockedVisuals() {
         lockedOutline.path = nil
         lockedBorder.path = nil
-        border.lineDashPattern = nil
         for badge in lockedBadges { badge.layer.isHidden = true }
     }
 
@@ -26,7 +43,7 @@ extension OverlayView {
         var origin = CGPoint(x: rect.midX - pillSize.width / 2, y: rect.minY - pillSize.height - 10)
         if origin.y < 6 { origin.y = rect.minY + 10 }
         origin.x = max(6, min(origin.x, max(6, bounds.maxX - pillSize.width - 6)))
-        let obstacles = visibleOverlayControls
+        let obstacles = visibleOverlayControls + [magnifierFrame].compactMap { $0 }
         for _ in 0..<obstacles.count {
             var shifted = false
             for obstacle in obstacles where CGRect(origin: origin, size: pillSize).intersects(obstacle.insetBy(dx: -8, dy: -8)) {
@@ -42,14 +59,20 @@ extension OverlayView {
     private struct WindowPreview {
         var windows: [WindowTarget] = []
         var rects: [CGRect] = []
-        var highlight: OverlayController.HoveredWindow?
+        var highlightedIndex: Int?
     }
 
     private var windowPreview: WindowPreview {
         guard mode == .area, selection.isTooSmall else { return WindowPreview() }
-        var preview = WindowPreview(windows: selectedWindows, rects: selectedWindows.compactMap(visiblePart), highlight: highlightedWindow)
-        if let highlightedWindow, !selectedWindows.contains(highlightedWindow.window) {
+        var preview = WindowPreview(windows: selectedWindows)
+        for window in selectedWindows {
+            guard let part = visiblePart(of: window) else { continue }
+            if window == highlightedWindow?.window { preview.highlightedIndex = preview.rects.count }
+            preview.rects.append(part)
+        }
+        if let highlightedWindow, !highlightedWindow.area.isEmpty, !selectedWindows.contains(highlightedWindow.window) {
             preview.windows.append(highlightedWindow.window)
+            preview.highlightedIndex = preview.rects.count
             preview.rects.append(highlightedWindow.area)
         }
         return preview
@@ -60,7 +83,15 @@ extension OverlayView {
         return !part.isNull && !part.isEmpty ? part : nil
     }
 
+    private var displayedElement: WindowElement? {
+        if mode == .window { return pickedElement }
+        guard selection.isTooSmall, let element = snappedElement else { return nil }
+        let part = element.frame.intersection(display.frame)
+        return part.isEmpty ? nil : WindowElement(frame: part, name: element.name)
+    }
+
     func updateSelectionLayers() {
+        defer { updateLoupeRoom() }
         if mode == .window, !selectedWindows.isEmpty {
             updateMultiWindowSelectionLayers()
             return
@@ -68,14 +99,15 @@ extension OverlayView {
         hideLockedVisuals()
         let roomPath = CGMutablePath()
         roomPath.addRect(bounds)
-        let element = mode == .window ? pickedElement : nil
-        let preview = windowPreview
+        let element = displayedElement
+        let preview = element == nil ? windowPreview : WindowPreview()
         let selectedBounds = preview.rects.dropFirst().reduce(preview.rects.first) { $0?.union($1) }
         let target = mode == .window
             ? (element?.frame ?? hoveredWindow?.frame)?.intersection(display.frame)
-            : (selection.isTooSmall ? selectedBounds : selection.rect)
+            : (element?.frame ?? (selection.isTooSmall ? selectedBounds : selection.rect))
         guard let globalRect = target, !globalRect.isNull, !globalRect.isEmpty else {
             room.path = roomPath
+            windowTint.path = nil
             outline.path = nil
             border.path = nil
             showCoveredEdge(nil)
@@ -88,35 +120,55 @@ extension OverlayView {
         drawSelectionEdges(in: rect, windowPreview: preview, roomPath: roomPath)
         let text = selectionReading(globalRect, element: element, preview: preview)
         sizePill.text = text
-        sizePill.layer.isHidden = purpose == .text || (mode == .area && !showsReading && preview.rects.isEmpty)
-        // Text mode has no readings; a hovered window is named, without its size.
+        let showsPreview = mode == .window || !preview.rects.isEmpty || element != nil || showsElementHint
+        sizePill.layer.isHidden = purpose == .text || !(showsReading || showsPreview)
+        updateSelectionValue(text, preview: showsPreview)
+        positionSizePill(under: rect)
+    }
+
+    private func updateSelectionValue(_ text: String, preview: Bool) {
         if isDraggingSelection, selection.usesKeyboard {
             setAccessibilityValue(keyboardAreaReading)
+        } else if purpose == .text, mode == .window {
+            setAccessibilityValue(hoveredWindow?.ownerName)
         } else {
-            setAccessibilityValue(purpose == .text ? (mode == .window ? hoveredWindow?.ownerName : nil) : text)
+            // Capture Text hides the size pill, but a snapped highlight still has a spoken size.
+            setAccessibilityValue(purpose == .text && !preview ? nil : text)
         }
-        positionSizePill(under: rect)
     }
 
     private func drawSelectionEdges(in rect: CGRect, windowPreview: WindowPreview, roomPath: CGMutablePath) {
         let windowRects = windowPreview.rects.map(local)
-        let windowPath = Self.roundedWindowPath(windowRects)
-        let windowMaskPath = SelectionChromeView.unionPath(Self.roundedWindowPaths(windowRects))
-        roomPath.addPath(windowMaskPath ?? (windowPath.isEmpty ? CGPath(rect: rect, transform: nil) : windowPath))
-        room.path = roomPath
-        var edge = windowPath.isEmpty ? CGPath(rect: rect, transform: nil) : windowPath
-        showCoveredEdge(nil)
-        if purpose != .text, let highlight = windowPreview.highlight,
-           let covers = windowPreviewOcclusion[highlight.window.id], !covers.isEmpty {
-            let split = Self.splitEdge(edge, of: local(highlight.area), coveredBy: covers.map(local))
-            edge = split.visible
-            showCoveredEdge(split.covered)
+        var paths = windowPreview.windows.compactMap { Self.windowPath($0.frame, radius: $0.cornerRadius, on: display) }
+        if mode == .window, pickedElement == nil, let hoveredWindow {
+            paths = Self.windowPaths([hoveredWindow.frame], radii: [hoveredWindow.cornerRadius], on: display)
         }
+        if paths.isEmpty { paths.append(CGPath(rect: rect, transform: nil)) }
+        roomPath.addPath(SelectionChromeView.unionPath(paths) ?? Self.combinedPath(paths))
+        room.path = roomPath
+        windowTint.path = mode == .window && !showsWindowEdge ? Self.combinedPath(paths) : nil
+        if mode == .window, !showsWindowEdge {
+            outline.path = nil
+            border.path = nil
+            snapEdges.path = nil
+            showCoveredEdge(nil)
+            return
+        }
+        // A window covering the highlight can be behind another selected window.
+        if purpose != .text, let index = windowPreview.highlightedIndex, let highlight = highlightedWindow,
+           let covers = windowPreviewOcclusion[highlight.window.id], !covers.isEmpty {
+            let split = Self.splitEdge(paths[index], of: windowRects[index], coveredBy: covers.map(local))
+            paths[index] = split.visible
+            showCoveredEdge(split.covered)
+        } else {
+            showCoveredEdge(nil)
+        }
+        let edge = Self.combinedPath(paths)
         let inset = Self.textSelectionEdge(increasedContrast: increasedContrast) / 2
         let drawn = purpose == .text ? rect.integral.insetBy(dx: inset, dy: inset) : rect
-        border.path = purpose == .text ? CGPath(rect: drawn, transform: nil) : edge
+        border.path = purpose == .text && mode == .area ? CGPath(rect: drawn, transform: nil) : edge
         outline.path = edge
-        snapEdges.path = mode == .area && windowPreview.highlight == nil ? Self.path(of: selection.snappedEdges, in: drawn) : nil
+        snapEdges.path = mode == .area && windowPreview.highlightedIndex == nil ? Self.path(of: selection.snappedEdges, in: drawn) : nil
     }
 
     /// Splits a window's edge where windows in front of it cover it: `visible` is drawn solid as ever, `covered` dashed.
@@ -138,7 +190,7 @@ extension OverlayView {
     }
 
     private func selectionReading(_ globalRect: CGRect, element: WindowElement?, preview: WindowPreview) -> String {
-        if mode == .window, let text = windowReading(for: element) { return text }
+        if let text = windowReading(for: element) { return text }
         if mode == .area, selection.isTooSmall, !preview.rects.isEmpty {
             return areaWindowReading(globalRect, areaWindows: preview.windows)
         }
@@ -148,25 +200,21 @@ extension OverlayView {
 
     private func windowReading(for element: WindowElement?) -> String? {
         if let element {
-            let scale = display.pixelsPerPoint
-            let size = "\(Int((element.frame.width * scale).rounded())) × \(Int((element.frame.height * scale).rounded()))"
+            let size = AreaFrame.pixelReading(element.frame.size, pixelsPerPoint: display.pixelsPerPoint)
             return element.name.map { "\($0)  ·  \(size)" } ?? size
         }
         if showsElementHint {
             return String(localized: "Allow OhMyShot in Privacy & Security › Accessibility to pick parts of windows", bundle: .module)
         }
-        guard let win = hoveredWindow else { return nil }
-        let scale = display.pixelsPerPoint
-        let width = Int((win.frame.width * scale).rounded())
-        let height = Int((win.frame.height * scale).rounded())
-        return win.ownerName.isEmpty ? "\(width) × \(height)" : "\(win.ownerName)  ·  \(width) × \(height)"
+        guard mode == .window, let win = hoveredWindow else { return nil }
+        return areaWindowReading(win.frame, areaWindows: [win])
     }
 
     private func areaWindowReading(_ globalRect: CGRect, areaWindows: [WindowTarget]) -> String {
         let scale = display.pixelsPerPoint
-        let width = Int((globalRect.width * scale).rounded())
-        let height = Int((globalRect.height * scale).rounded())
         if areaWindows.count > 1 {
+            let width = Int((globalRect.width * scale).rounded())
+            let height = Int((globalRect.height * scale).rounded())
             return String(localized: "\(areaWindows.count) windows  ·  \(width) × \(height)", bundle: .module)
         }
         let size = AreaFrame.pixelReading(globalRect.size, pixelsPerPoint: scale)
@@ -177,39 +225,38 @@ extension OverlayView {
     private struct LockedWindow {
         let index: Int
         let rect: CGRect
+        let path: CGPath
     }
 
     /// Draws locked windows in `selectedWindows` with distinct accent outlines and numbered order badges,
-    /// keeping any separate unshifted hovered window in a dashed white outline so the user always sees what
-    /// is locked versus merely hovered.
+    /// tinting any separate unshifted hovered window so the user always sees what is locked versus merely hovered.
     private func updateMultiWindowSelectionLayers() {
         let lockedOnDisplay = selectedWindows.enumerated().compactMap { index, win in
-            visiblePart(of: win).map { LockedWindow(index: index, rect: local($0)) }
+            visiblePart(of: win).flatMap { part in
+                Self.windowPath(win.frame, radius: win.cornerRadius, on: display).map {
+                    LockedWindow(index: index, rect: local(part), path: $0)
+                }
+            }
         }
-        let hoveredRect = hoveredWindow.flatMap { hovered -> CGRect? in
-            guard !selectedWindows.contains(hovered) else { return nil }
-            return visiblePart(of: hovered).map(local)
-        }
-        cutOutWindows(lockedOnDisplay, hoveredRect: hoveredRect)
+        // Return confirms the locked set, never an additional window under the pointer.
+        let candidate = awaitsAnnotation ? nil : hoveredWindow.flatMap { selectedWindows.contains($0) ? nil : $0 }
+        let hoveredRect = candidate.flatMap(visiblePart).map(local)
+        let hoveredPath = candidate.flatMap { Self.windowPath($0.frame, radius: $0.cornerRadius, on: display) }
+        cutOutWindows(lockedOnDisplay.map(\.path) + [hoveredPath].compactMap { $0 })
         outlineLockedWindows(lockedOnDisplay)
         showOrderBadges(lockedOnDisplay)
-        outlineCandidate(hoveredRect)
+        windowTint.path = hoveredPath
+        outline.path = nil
+        border.path = nil
+        showCoveredEdge(nil)
+        snapEdges.path = nil
         showLockedWindowReading(lockedOnDisplay, hoveredRect: hoveredRect)
     }
 
-    private func cutOutWindows(_ lockedOnDisplay: [LockedWindow], hoveredRect: CGRect?) {
+    private func cutOutWindows(_ paths: [CGPath]) {
         // Punch out every locked window and any hovered candidate without dark even-odd overlaps.
-        var cutout: CGPath?
-        for item in lockedOnDisplay {
-            let piece = CGPath(rect: item.rect, transform: nil)
-            cutout = cutout.map { $0.union(piece) } ?? piece
-        }
-        if let hoveredRect {
-            let piece = CGPath(rect: hoveredRect, transform: nil)
-            cutout = cutout.map { $0.union(piece) } ?? piece
-        }
         let fullBounds = CGPath(rect: bounds, transform: nil)
-        room.path = cutout.map { fullBounds.subtracting($0) } ?? fullBounds
+        room.path = SelectionChromeView.unionPath(paths).map { fullBounds.subtracting($0) } ?? fullBounds
     }
 
     private func outlineLockedWindows(_ lockedOnDisplay: [LockedWindow]) {
@@ -219,7 +266,7 @@ extension OverlayView {
             lockedBorder.path = nil
         } else {
             let lockedPath = CGMutablePath()
-            for item in lockedOnDisplay { lockedPath.addRect(item.rect) }
+            for item in lockedOnDisplay { lockedPath.addPath(item.path) }
             lockedOutline.path = lockedPath
             lockedBorder.path = lockedPath
         }
@@ -249,38 +296,10 @@ extension OverlayView {
         }
     }
 
-    private func outlineCandidate(_ hoveredRect: CGRect?) {
-        // Candidate hovered window (not in `selectedWindows`): distinct dashed white outline.
-        if let hoveredRect {
-            let hoverEdge = CGPath(rect: hoveredRect, transform: nil)
-            let inset = Self.textSelectionEdge(increasedContrast: increasedContrast) / 2
-            let drawn = purpose == .text ? hoveredRect.integral.insetBy(dx: inset, dy: inset) : hoveredRect
-            outline.path = hoverEdge
-            border.path = purpose == .text ? CGPath(rect: drawn, transform: nil) : hoverEdge
-            border.lineDashPattern = [6, 4]
-            showCoveredEdge(nil)
-        } else {
-            outline.path = nil
-            border.path = nil
-            border.lineDashPattern = nil
-            showCoveredEdge(nil)
-        }
-        snapEdges.path = nil
-    }
-
     private func showLockedWindowReading(_ lockedOnDisplay: [LockedWindow], hoveredRect: CGRect?) {
         // Size reading reflects only the locked windows that will actually be captured.
         let lockedUnion = selectedWindows.dropFirst().reduce(selectedWindows[0].frame) { $0.union($1.frame) }
-        let scale = display.pixelsPerPoint
-        let width = Int((lockedUnion.width * scale).rounded())
-        let height = Int((lockedUnion.height * scale).rounded())
-        let text: String
-        if selectedWindows.count > 1 {
-            text = String(localized: "\(selectedWindows.count) windows  ·  \(width) × \(height)", bundle: .module)
-        } else {
-            let win = selectedWindows[0]
-            text = win.ownerName.isEmpty ? "\(width) × \(height)" : "\(win.ownerName)  ·  \(width) × \(height)"
-        }
+        let text = areaWindowReading(lockedUnion, areaWindows: selectedWindows)
         sizePill.text = text
         setAccessibilityValue(purpose == .text ? selectedWindows.map(\.ownerName).joined(separator: ", ") : text)
 

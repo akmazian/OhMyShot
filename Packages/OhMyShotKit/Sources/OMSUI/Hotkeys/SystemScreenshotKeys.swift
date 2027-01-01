@@ -4,6 +4,10 @@ import KeyboardShortcuts
 /// macOS's own screenshot shortcuts (Keyboard Settings › Keyboard Shortcuts › Screenshots), read and never written. The
 /// release build's defaults are ⇧⌘3, ⇧⌘4, and ⇧⌘5, as macOS's are, and macOS answers its keys first while they are on.
 public enum SystemScreenshotKeys {
+    static func openKeyboardSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!)
+    }
+
     /// One of OhMyShot's shortcuts whose keys are also one of macOS's screenshot shortcuts.
     public struct Clash: Equatable, Identifiable {
         public let shortcut: CaptureShortcut
@@ -14,18 +18,19 @@ public enum SystemScreenshotKeys {
         public var id: CaptureShortcut { shortcut }
     }
 
-    /// An OhMyShot shortcut's keys, as `clashes` compares them.
+    /// A shortcut shown in the guide. Only regular key combinations can clash with macOS.
     public struct Binding {
         let shortcut: CaptureShortcut
-        let keyCode: Int
-        let modifiers: NSEvent.ModifierFlags
-        let keys: String
+        let assignment: AssignedShortcut
+        var keys: String { assignment.displayString }
+
+        init(_ shortcut: CaptureShortcut, _ assignment: AssignedShortcut) {
+            self.shortcut = shortcut
+            self.assignment = assignment
+        }
 
         init(_ shortcut: CaptureShortcut, _ keys: KeyboardShortcuts.Shortcut) {
-            self.shortcut = shortcut
-            keyCode = keys.carbonKeyCode
-            modifiers = keys.modifiers
-            self.keys = keys.description
+            self.init(shortcut, .keys(keys))
         }
     }
 
@@ -49,7 +54,9 @@ public enum SystemScreenshotKeys {
 
     /// OhMyShot's shortcuts as they are set now.
     public static func currentBindings() -> [Binding] {
-        CaptureShortcut.allCases.compactMap { shortcut in KeyboardShortcuts.getShortcut(for: shortcut.name).map { Binding(shortcut, $0) } }
+        CaptureShortcut.allCases.compactMap { shortcut in
+            HotkeyCenter.assignedShortcut(for: shortcut.name).map { Binding(shortcut, $0) }
+        }
     }
 
     /// The keys a build's shortcuts have until someone changes them.
@@ -63,8 +70,9 @@ public enum SystemScreenshotKeys {
     public static func clashes(hotKeys: [String: Any]?, bindings: [Binding]) -> [Clash] {
         let system = parsedSystemHotKeys(from: hotKeys)
         return bindings.compactMap { binding -> (order: Int, clash: Clash)? in
-            let modifiers = binding.modifiers.intersection(keyModifiers)
-            let same = system.indices.filter { system[$0].keyCode == binding.keyCode && system[$0].modifiers == modifiers }
+            guard let keys = binding.assignment.regularShortcut else { return nil }
+            let modifiers = keys.modifiers.intersection(keyModifiers)
+            let same = system.indices.filter { system[$0].keyCode == keys.carbonKeyCode && system[$0].modifiers == modifiers }
             guard let first = same.first else { return nil }
             return (first, Clash(shortcut: binding.shortcut, keys: binding.keys, takenByMacOS: same.contains { system[$0].isOn }))
         }
@@ -88,10 +96,11 @@ public enum SystemScreenshotKeys {
         screenshotHotKeys.map { hotKey in
             let entry = hotKeys?[hotKey.id] as? [String: Any]
             let isOn = (entry?["enabled"] as? NSNumber)?.boolValue ?? true
-            guard let parameters = (entry?["value"] as? [String: Any])?["parameters"] as? [Int], parameters.count == 3 else {
+            guard let parameters = (entry?["value"] as? [String: Any])?["parameters"] as? [Int],
+                  parameters.count == 3, let flags = UInt(exactly: parameters[2]) else {
                 return (hotKey.keyCode, hotKey.modifiers, isOn)
             }
-            return (parameters[1], NSEvent.ModifierFlags(rawValue: UInt(parameters[2])).intersection(keyModifiers), isOn)
+            return (parameters[1], NSEvent.ModifierFlags(rawValue: flags).intersection(keyModifiers), isOn)
         }
     }
 }

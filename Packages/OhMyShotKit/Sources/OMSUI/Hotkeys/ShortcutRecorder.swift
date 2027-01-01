@@ -5,13 +5,84 @@ import KeyboardShortcuts
 import OMSCore
 import SwiftUI
 
+/// Both global shortcut recorders accept an unmodified or Shift-only key only for F1–F35.
+enum ShortcutRecordingKeys {
+    static func modifiers(from flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
+        flags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad])
+    }
+
+    static func allows(_ key: NSEvent.SpecialKey?, modifiers: NSEvent.ModifierFlags) -> Bool {
+        !modifiers.subtracting([.shift, .function]).isEmpty || key.map(functionKeys.contains) == true
+    }
+
+    private static let functionKeys: Set<NSEvent.SpecialKey> = [
+        .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10,
+        .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20,
+        .f21, .f22, .f23, .f24, .f25, .f26, .f27, .f28, .f29, .f30,
+        .f31, .f32, .f33, .f34, .f35,
+    ]
+}
+
+/// Both recorders check menu and system bindings before writing or clearing any shortcut.
+struct ShortcutConflictCheck {
+    static let defaultPolicy = KeyboardShortcuts.ConflictPolicy(menuItem: .warn, systemShortcut: .warn)
+    var policy = Self.defaultPolicy
+    var locale: Locale = .current
+    let present: (NSAlert) -> NSApplication.ModalResponse
+
+    func allows(
+        _ shortcut: KeyboardShortcuts.Shortcut, current: KeyboardShortcuts.Shortcut?,
+        in menu: NSMenu?, takenBySystem: @autoclosure () -> Bool
+    ) -> Bool {
+        let match = shortcut == current ? nil : menu.flatMap { ShortcutRecorderField.findMenuItem(matching: shortcut, in: $0) }
+        return allows(menuItem: match, takenBySystem: takenBySystem())
+    }
+
+    func allows(menuItem: NSMenuItem?, takenBySystem: @autoclosure () -> Bool) -> Bool {
+        if let menuItem {
+            let format = locale.shortcutString("This shortcut cannot be used because it is already used by the menu item “%@”.")
+            let title = String(format: format, locale: locale, menuItem.title)
+            guard confirm(policy.menuItem, title: title) else { return false }
+        }
+        if takenBySystem() {
+            let title = locale.shortcutString("This shortcut cannot be used because it is already used by a system-wide keyboard shortcut.")
+            let message = locale.shortcutString("Most system-wide keyboard shortcuts can be changed in System Settings › Keyboard › Keyboard Shortcuts.")
+            return confirm(policy.systemShortcut, title: title, message: message)
+        }
+        return true
+    }
+
+    private func confirm(_ behavior: KeyboardShortcuts.ConflictBehavior, title: String, message: String? = nil) -> Bool {
+        guard behavior != .allow else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        if let message { alert.informativeText = message }
+        if behavior == .warn {
+            alert.addButton(withTitle: locale.shortcutString("Cancel")).keyEquivalent = "\u{1b}"
+            alert.addButton(withTitle: locale.shortcutString("Use Anyway"))
+        } else {
+            alert.addButton(withTitle: locale.shortcutString("OK"))
+        }
+        return present(alert) == .alertSecondButtonReturn && behavior == .warn
+    }
+}
+
+private extension Locale {
+    func shortcutString(_ key: String.LocalizationValue) -> String {
+        var resource = LocalizedStringResource(key, bundle: .atURL(Bundle.module.bundleURL))
+        resource.locale = self
+        return String(localized: resource)
+    }
+}
+
 /// Native `NSSearchField`-based shortcut recorder matching `KeyboardShortcuts.RecorderCocoa` visually while
 /// supporting both standard key combinations (e.g. ⇧⌘4) and double-tapped modifier keys (⌘⌘, ⌥⌥, ⌃⌃, ⇧⇧), and,
 /// for the annotation editor's keys, a single key on its own (A, [).
 final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     private static weak var activeRecorder: ShortcutRecorderField?
     private static var previousKeyboardShortcutsEnabled = true
-    private static let keyboardShortcutsDidChangeNotification = Notification.Name("KeyboardShortcuts_shortcutByNameDidChange")
+    static let keyboardShortcutsDidChangeNotification = Notification.Name("KeyboardShortcuts_shortcutByNameDidChange")
 
     private enum StorageMode {
         case name
@@ -24,16 +95,15 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     private let minimumWidth = 130.0
     private let storageMode: StorageMode
     private let defaults: UserDefaults
-    private var onChange: ((AssignedShortcut?) -> Void)?
+    private let onChange: ((AssignedShortcut?) -> Void)?
     private var bindingShortcut: AssignedShortcut?
     private var editorKey: EditorKey?
     private var onEditorKeyChange: ((EditorKey?) -> Void)?
     private var canBecomeKey = false
     private var isUpdatingDisplay = false
     private var isRecording = false
-    private var pendingModifier: ModifierDoubleTap?
-    private var pendingResetTask: Task<Void, Never>?
-    private var detector = ModifierDoubleTapDetector()
+    let doubleTapRecorder = ModifierDoubleTapRecorder()
+    private var pendingModifier: ModifierDoubleTap? { doubleTapRecorder.pendingModifier }
     private var eventMonitor: AnyObject?
     private var shortcutsNameChangeObserver: NSObjectProtocol?
     private var doubleTapChangeObserver: NSObjectProtocol?
@@ -46,8 +116,11 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     /// Injectable for deterministic tests so real input activity during test runs does not interfere.
     var activityProvider: () -> ModifierDoubleTapDetector.ActivitySnapshot = { .current() }
 
-    var conflictPolicy = KeyboardShortcuts.ConflictPolicy(menuItem: .warn, systemShortcut: .warn)
+    var conflictPolicy = ShortcutConflictCheck.defaultPolicy
     var acceptsShortcut: ((AssignedShortcut) -> Bool)?
+    var customShortcuts: (() -> [CustomCaptureShortcut])?
+    var confirmReassignment: ((String) -> Bool)?
+    var reassigned: (([KeyboardShortcuts.Name]) -> Void)?
     /// Whether an editor key recorded is kept; one this refuses leaves the key as it was.
     var acceptsEditorKey: ((EditorKey) -> Bool)?
     /// The editor key's own default, recorded again without the warning another of the menu bar's keys gets: Copy's
@@ -128,11 +201,8 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         }
     }
 
-    private var showsCancelButton: Bool {
-        get { (cell as? NSSearchFieldCell)?.cancelButtonCell != nil }
-        set {
-            (cell as? NSSearchFieldCell)?.cancelButtonCell = newValue ? cancelButton : nil
-        }
+    private func setCancelButtonVisible(_ visible: Bool) {
+        (cell as? NSSearchFieldCell)?.cancelButtonCell = visible ? cancelButton : nil
     }
 
     init(
@@ -170,6 +240,7 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         self.shortcutName = KeyboardShortcuts.Name("")
         self.defaults = .standard
         self.storageMode = .editorKey
+        self.onChange = nil
         self.editorKey = editorKey
         self.onEditorKeyChange = onChange
         super.init(frame: NSRect(x: 0, y: 0, width: minimumWidth, height: 24))
@@ -188,10 +259,6 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         removeObserver(&windowDidResignKeyObserver)
         removeObserver(&windowDidBecomeKeyObserver)
         endRecording()
-    }
-
-    func setOnChange(_ handler: ((AssignedShortcut?) -> Void)?) {
-        onChange = handler
     }
 
     func useCapsule() {
@@ -213,6 +280,10 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         setContentHuggingPriority(.defaultHigh, for: .vertical)
         setContentHuggingPriority(.defaultHigh, for: .horizontal)
         cancelButton = (cell as? NSSearchFieldCell)?.cancelButtonCell
+        doubleTapRecorder.previewChanged = { [weak self] in
+            self?.updateDisplay()
+            self?.hideCaret()
+        }
         updatePlaceholder()
     }
 
@@ -249,7 +320,7 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         if usesCapsule {
             stringValue = isRecording ? "" : (displayedKeys ?? "")
             updatePlaceholder()
-            showsCancelButton = false
+            setCancelButtonVisible(false)
             invalidateIntrinsicContentSize()
             updateAccessibilityValue()
             return
@@ -257,11 +328,11 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         if let pendingModifier {
             stringValue = ""
             placeholderString = "\(pendingModifier.singleSymbol)…"
-            showsCancelButton = false
+            setCancelButtonVisible(false)
         } else {
             stringValue = displayedKeys ?? ""
             updatePlaceholder()
-            showsCancelButton = !stringValue.isEmpty
+            setCancelButtonVisible(!stringValue.isEmpty)
         }
         updateAccessibilityValue()
     }
@@ -300,35 +371,18 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     }
 
     private func setUpObservers() {
-        guard storageMode == .name else { return }
-
-        shortcutsNameChangeObserver = NotificationCenter.default.addObserver(
-            forName: Self.keyboardShortcutsDidChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
-            let changedName = notification.userInfo?["name"] as? KeyboardShortcuts.Name
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if changedName == nil || changedName == self.shortcutName {
+        func observe(_ name: Notification.Name) -> NSObjectProtocol {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] notification in
+                let changedName = notification.userInfo?["name"] as? KeyboardShortcuts.Name
+                Task { @MainActor [weak self] in
+                    guard let self, changedName == nil || changedName == self.shortcutName else { return }
                     self.updateDisplay()
                 }
             }
         }
 
-        doubleTapChangeObserver = NotificationCenter.default.addObserver(
-            forName: .modifierDoubleTapShortcutsDidChange,
-            object: nil,
-            queue: nil
-        ) { [weak self] notification in
-            let changedName = notification.userInfo?["name"] as? KeyboardShortcuts.Name
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if changedName == nil || changedName == self.shortcutName {
-                    self.updateDisplay()
-                }
-            }
-        }
+        shortcutsNameChangeObserver = observe(Self.keyboardShortcutsDidChangeNotification)
+        doubleTapChangeObserver = observe(.modifierDoubleTapShortcutsDidChange)
     }
 
     private func removeObserver(_ observer: inout NSObjectProtocol?) {
@@ -345,15 +399,12 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     }
 
     override func viewDidMoveToWindow() {
+        removeObserver(&windowDidResignKeyObserver)
+        removeObserver(&windowDidBecomeKeyObserver)
         guard let window else {
-            removeObserver(&windowDidResignKeyObserver)
-            removeObserver(&windowDidBecomeKeyObserver)
             endRecording()
             return
         }
-
-        removeObserver(&windowDidResignKeyObserver)
-        removeObserver(&windowDidBecomeKeyObserver)
 
         windowDidResignKeyObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification,
@@ -399,10 +450,7 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
 
         isRecording = true
         capsuleRecordingChanged?(true)
-        pendingModifier = nil
-        pendingResetTask?.cancel()
-        pendingResetTask = nil
-        detector.reset()
+        doubleTapRecorder.reset()
 
         updateDisplay()
         hideCaret()
@@ -418,10 +466,7 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
 
     func endRecording() {
         stopEventMonitor()
-        pendingResetTask?.cancel()
-        pendingResetTask = nil
-        pendingModifier = nil
-        detector.reset()
+        doubleTapRecorder.reset()
         let wasRecording = isRecording
         isRecording = false
         if wasRecording { capsuleRecordingChanged?(false) }
@@ -455,38 +500,18 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
         }
 
         if event.type == .flagsChanged {
-            guard storageMode != .editorKey else { return event }
-            let outcome = detector.handleFlagsChanged(
-                flags: event.modifierFlags,
-                keyCode: event.keyCode,
-                timestamp: event.timestamp,
-                activity: activityProvider()
-            )
-            switch outcome {
-            case .none:
-                return event
-            case .pending(let modifier):
-                showPendingDoubleTap(modifier)
-                return event
-            case .cancelled:
-                clearPendingDoubleTap()
-                return event
-            case .triggered(let modifier):
-                clearPendingDoubleTap(updateUI: false)
-                commitRecordedShortcut(.doubleTap(modifier))
-                return nil
-            }
+            guard storageMode != .editorKey,
+                  let modifier = doubleTapRecorder.record(event, activity: activityProvider()) else { return event }
+            commitRecordedShortcut(.doubleTap(modifier))
+            return nil
         }
 
         guard event.type == .keyDown else { return event }
 
         // Any regular key press aborts an in-progress modifier double-tap.
-        detector.cancelForInterveningEvent()
-        if pendingModifier != nil {
-            clearPendingDoubleTap()
-        }
+        doubleTapRecorder.cancelForInterveningEvent()
 
-        let modifiers = normalizedModifiers(from: event.modifierFlags)
+        let modifiers = ShortcutRecordingKeys.modifiers(from: event.modifierFlags)
         if modifiers.isEmpty {
             switch event.specialKey {
             case .tab:
@@ -510,55 +535,17 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
             return recordEditorKey(event)
         }
 
-        // Shift alone is disallowed without another modifier or a function key (matching RecorderCocoa).
-        guard !modifiers.subtracting([.shift, .function]).isEmpty || isFunctionKey(event.specialKey),
+        guard ShortcutRecordingKeys.allows(event.specialKey, modifiers: modifiers),
               let regular = KeyboardShortcuts.Shortcut(event: event) else {
             NSSound.beep()
             return nil
         }
 
-        if let menuItem = mainMenuItemMatching(regular) {
-            let title = localizedFormat(
-                "This shortcut cannot be used because it is already used by the menu item “%@”.",
-                menuItem.title
-            )
-            guard handleConflict(conflictPolicy.menuItem, title: title) else { return nil }
-        }
-
-        if regular.isTakenBySystem {
-            let title = localized("This shortcut cannot be used because it is already used by a system-wide keyboard shortcut.")
-            let message = localized("Most system-wide keyboard shortcuts can be changed in System Settings › Keyboard › Keyboard Shortcuts.")
-            guard handleConflict(conflictPolicy.systemShortcut, title: title, message: message) else { return nil }
-        }
-
+        guard conflictCheck.allows(
+            regular, current: currentShortcut?.regularShortcut, in: NSApp?.mainMenu, takenBySystem: regular.isTakenBySystem
+        ) else { return nil }
         commitRecordedShortcut(.keys(regular))
         return nil
-    }
-
-    private func showPendingDoubleTap(_ modifier: ModifierDoubleTap) {
-        pendingResetTask?.cancel()
-        pendingModifier = modifier
-        updateDisplay()
-        hideCaret()
-
-        let timeout = detector.maxDoubleTapInterval
-        pendingResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(timeout))
-            guard !Task.isCancelled, let self, self.pendingModifier == modifier else { return }
-            self.detector.reset()
-            self.clearPendingDoubleTap()
-        }
-    }
-
-    private func clearPendingDoubleTap(updateUI: Bool = true) {
-        pendingResetTask?.cancel()
-        pendingResetTask = nil
-        guard pendingModifier != nil else { return }
-        pendingModifier = nil
-        if updateUI {
-            updateDisplay()
-            hideCaret()
-        }
     }
 
     /// Records one of the editor's keys: any key that types something, on its own as well as with modifiers. A
@@ -569,18 +556,10 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
             return nil
         }
         if !key.modifiers.isEmpty {
-            if key != editorKey, key != editorDefaultKey, let mainMenu = NSApp?.mainMenu, let menuItem = Self.findMenuItem(matching: key, in: mainMenu) {
-                let title = localizedFormat(
-                    "This shortcut cannot be used because it is already used by the menu item “%@”.",
-                    menuItem.title
-                )
-                guard handleConflict(conflictPolicy.menuItem, title: title) else { return nil }
-            }
-            if KeyboardShortcuts.Shortcut(event: event)?.isTakenBySystem == true {
-                let title = localized("This shortcut cannot be used because it is already used by a system-wide keyboard shortcut.")
-                let message = localized("Most system-wide keyboard shortcuts can be changed in System Settings › Keyboard › Keyboard Shortcuts.")
-                guard handleConflict(conflictPolicy.systemShortcut, title: title, message: message) else { return nil }
-            }
+            guard conflictCheck.allows(
+                menuItem: menuItemMatching(key, in: NSApp?.mainMenu),
+                takenBySystem: KeyboardShortcuts.Shortcut(event: event)?.isTakenBySystem == true
+            ) else { return nil }
         }
         if acceptsEditorKey?(key) != false { saveEditorKey(key) }
         endRecording()
@@ -589,13 +568,24 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     }
 
     private func commitRecordedShortcut(_ assigned: AssignedShortcut) {
-        if acceptsShortcut?(assigned) != false { saveShortcut(assigned) }
-        endRecording()
-        blur()
+        defer { endRecording(); blur() }
+        guard acceptsShortcut?(assigned) != false else { return }
+        guard storageMode == .name, let customShortcuts else { return saveShortcut(assigned) }
+        let target = shortcutName
+        guard let cleared = ShortcutReassignment.commit(
+            assigned, for: target, customShortcuts: customShortcuts, defaults: defaults,
+            confirm: { [self] names in
+                // Drop the event monitor before a modal alert can receive Return or Escape.
+                endRecording()
+                blur()
+                return confirmReassignment?(names) ?? ShortcutReassignment.ask(owner: names, keys: assigned.displayString)
+            }
+        ) else { return }
+        onChange?(assigned)
+        reassigned?(cleared)
     }
 
     private func clearRecordedShortcut() {
-        clearPendingDoubleTap(updateUI: false)
         clearKeys()
         updateDisplay()
         focus()
@@ -643,16 +633,15 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard !isUpdatingDisplay else { return }
         if stringValue.isEmpty {
-            clearPendingDoubleTap(updateUI: false)
-            detector.reset()
+            doubleTapRecorder.reset()
             clearKeys()
-            showsCancelButton = false
+            setCancelButtonVisible(false)
             updatePlaceholder()
             updateAccessibilityValue()
             focus()
             hideCaret()
         } else {
-            showsCancelButton = true
+            setCancelButtonVisible(true)
         }
     }
 
@@ -671,88 +660,46 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
 
     // MARK: - Conflict Handling
 
-    private func mainMenuItemMatching(_ shortcut: KeyboardShortcuts.Shortcut) -> NSMenuItem? {
-        guard shortcut != currentShortcut?.regularShortcut,
-              let mainMenu = NSApp?.mainMenu else {
-            return nil
-        }
-        return Self.findMenuItem(matching: shortcut, in: mainMenu)
+    private var conflictCheck: ShortcutConflictCheck {
+        ShortcutConflictCheck(policy: conflictPolicy, locale: locale, present: showConflictAlert)
     }
 
-    private static func findMenuItem(matching shortcut: KeyboardShortcuts.Shortcut, in menu: NSMenu) -> NSMenuItem? {
+    static func findMenuItem(matching shortcut: KeyboardShortcuts.Shortcut, in menu: NSMenu) -> NSMenuItem? {
+        findMenuItem(in: menu, inferringShift: shortcut.modifiers.contains(.shift)) {
+            shortcut.nsMenuItemKeyEquivalent == $0 && shortcut.modifiers == $1
+        }
+    }
+
+    func menuItemMatching(_ key: EditorKey, in menu: NSMenu?) -> NSMenuItem? {
+        guard key != editorKey, key != editorDefaultKey, let menu else { return nil }
+        return Self.findMenuItem(in: menu, inferringShift: true) {
+            !$0.isEmpty && EditorKey($0, modifiers: $1) == key
+        }
+    }
+
+    private static func findMenuItem(
+        in menu: NSMenu, inferringShift: Bool,
+        matches: (String, NSEvent.ModifierFlags) -> Bool
+    ) -> NSMenuItem? {
         for item in menu.items {
             var keyEquivalent = item.keyEquivalent
             var modifierMask = item.keyEquivalentModifierMask
-            if shortcut.modifiers.contains(.shift), keyEquivalent.lowercased() != keyEquivalent {
+            if inferringShift, keyEquivalent.lowercased() != keyEquivalent {
                 keyEquivalent = keyEquivalent.lowercased()
                 modifierMask.insert(.shift)
             }
-            if shortcut.nsMenuItemKeyEquivalent == keyEquivalent, shortcut.modifiers == modifierMask {
-                return item
-            }
-            if let submenu = item.submenu, let match = findMenuItem(matching: shortcut, in: submenu) {
+            if matches(keyEquivalent, modifierMask) { return item }
+            if let submenu = item.submenu, let match = findMenuItem(in: submenu, inferringShift: inferringShift, matches: matches) {
                 return match
             }
         }
         return nil
     }
 
-    private static func findMenuItem(matching key: EditorKey, in menu: NSMenu) -> NSMenuItem? {
-        for item in menu.items {
-            var keyEquivalent = item.keyEquivalent
-            var modifierMask = item.keyEquivalentModifierMask
-            if keyEquivalent.lowercased() != keyEquivalent {
-                keyEquivalent = keyEquivalent.lowercased()
-                modifierMask.insert(.shift)
-            }
-            if !keyEquivalent.isEmpty, EditorKey(keyEquivalent, modifiers: modifierMask) == key {
-                return item
-            }
-            if let submenu = item.submenu, let match = findMenuItem(matching: key, in: submenu) {
-                return match
-            }
-        }
-        return nil
-    }
-
-    private func handleConflict(
-        _ behavior: KeyboardShortcuts.ConflictBehavior,
-        title: String,
-        message: String? = nil
-    ) -> Bool {
-        switch behavior {
-        case .block:
-            showConflictAlert(title: title, message: message, buttonTitles: [localized("OK")])
-            return false
-        case .warn:
-            let response = showConflictAlert(
-                title: title,
-                message: message,
-                buttonTitles: [localized("OK"), localized("Use Anyway")]
-            )
-            return response == .alertSecondButtonReturn
-        case .allow:
-            return true
-        }
-    }
-
-    @discardableResult
-    private func showConflictAlert(
-        title: String,
-        message: String?,
-        buttonTitles: [String]
-    ) -> NSApplication.ModalResponse {
+    private func showConflictAlert(_ alert: NSAlert) -> NSApplication.ModalResponse {
         let hostWindow = window
         endRecording()
         blur()
-
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.alertStyle = .warning
-        if let message { alert.informativeText = message }
-        for buttonTitle in buttonTitles {
-            alert.addButton(withTitle: buttonTitle)
-        }
 
         let response: NSApplication.ModalResponse
         if let hostWindow {
@@ -769,24 +716,6 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     }
 
     // MARK: - Helpers
-
-    private func normalizedModifiers(from flags: NSEvent.ModifierFlags) -> NSEvent.ModifierFlags {
-        flags
-            .intersection(.deviceIndependentFlagsMask)
-            .subtracting([.capsLock, .numericPad])
-    }
-
-    private func isFunctionKey(_ key: NSEvent.SpecialKey?) -> Bool {
-        guard let key else { return false }
-        return Self.functionKeys.contains(key)
-    }
-
-    private static let functionKeys: Set<NSEvent.SpecialKey> = [
-        .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10,
-        .f11, .f12, .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20,
-        .f21, .f22, .f23, .f24, .f25, .f26, .f27, .f28, .f29, .f30,
-        .f31, .f32, .f33, .f34, .f35,
-    ]
 
     private func hideCaret() {
         (currentEditor() as? NSTextView)?.insertionPointColor = .clear
@@ -805,13 +734,7 @@ final class ShortcutRecorderField: NSSearchField, NSSearchFieldDelegate {
     }
 
     private func localized(_ key: String.LocalizationValue) -> String {
-        var resource = LocalizedStringResource(key, bundle: .atURL(Bundle.module.bundleURL))
-        resource.locale = locale
-        return String(localized: resource)
-    }
-
-    private func localizedFormat(_ key: String.LocalizationValue, _ arg: String) -> String {
-        String(format: localized(key), locale: locale, arg)
+        locale.shortcutString(key)
     }
 }
 
@@ -851,6 +774,8 @@ struct ShortcutRecorder: NSViewRepresentable {
 
     private let source: Source
     private var acceptsShortcut: ((AssignedShortcut) -> Bool)?
+    private var customShortcuts: (() -> [CustomCaptureShortcut])?
+    private var reassigned: (([KeyboardShortcuts.Name]) -> Void)?
     private var acceptsEditorKey: ((EditorKey) -> Bool)?
     private var capsuleRecordingChanged: ((Bool) -> Void)?
     private let onChange: ((AssignedShortcut?) -> Void)?
@@ -876,6 +801,17 @@ struct ShortcutRecorder: NSViewRepresentable {
     init(editorKey: Binding<EditorKey?>, defaultKey: EditorKey? = nil) {
         self.source = .editorKey(editorKey, defaultKey: defaultKey)
         self.onChange = nil
+    }
+
+    /// Apply to a named, live recorder. A preset draft waits for its own Save action.
+    func resolvingConflicts(
+        customShortcuts: @escaping () -> [CustomCaptureShortcut],
+        reassigned: (([KeyboardShortcuts.Name]) -> Void)? = nil
+    ) -> Self {
+        var copy = self
+        copy.customShortcuts = customShortcuts
+        copy.reassigned = reassigned
+        return copy
     }
 
     func validating(_ accepts: @escaping (AssignedShortcut) -> Bool) -> Self {
@@ -939,6 +875,8 @@ struct ShortcutRecorder: NSViewRepresentable {
         coordinator.field = field
         field.locale = context.environment.locale
         field.acceptsShortcut = acceptsShortcut
+        field.customShortcuts = customShortcuts
+        field.reassigned = reassigned
         field.acceptsEditorKey = acceptsEditorKey
         if let capsuleRecordingChanged {
             field.capsuleRecordingChanged = capsuleRecordingChanged
@@ -954,6 +892,8 @@ struct ShortcutRecorder: NSViewRepresentable {
         coordinator.onChange = onChange
         nsView.locale = context.environment.locale
         nsView.acceptsShortcut = acceptsShortcut
+        nsView.customShortcuts = customShortcuts
+        nsView.reassigned = reassigned
         nsView.acceptsEditorKey = acceptsEditorKey
         nsView.capsuleRecordingChanged = capsuleRecordingChanged
 
@@ -962,9 +902,7 @@ struct ShortcutRecorder: NSViewRepresentable {
             nsView.shortcutName = name
         case .binding(let binding):
             coordinator.binding = binding
-            if nsView.shortcut != binding.wrappedValue {
-                nsView.shortcut = binding.wrappedValue
-            }
+            nsView.shortcut = binding.wrappedValue
         case .editorKey(let binding, let defaultKey):
             coordinator.editorKey = binding
             nsView.editorDefaultKey = defaultKey

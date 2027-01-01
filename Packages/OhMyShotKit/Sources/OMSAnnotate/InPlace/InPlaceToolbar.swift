@@ -7,11 +7,12 @@ import OMSDesign
 ///
 /// Glass because it is small, with an opaque window-colored backing inside so the frozen screen never
 /// shows through its symbols; a solid capsule with Reduce Transparency.
-final class InPlaceToolbar: NSView {
+final class InPlaceToolbar: AnnotationToolbar {
     enum Action: CaseIterable {
         case undo
         case redo
         case background
+        case moveControls
         case openInEditor
         case save
         case pin
@@ -21,50 +22,47 @@ final class InPlaceToolbar: NSView {
     }
 
     var onTool: ((AnnotationTool) -> Void)?
-    /// Double-clicking a single-shot tool chip locks or unlocks it so it stays in hand across marks.
-    var onLockTool: ((AnnotationTool) -> Void)?
+    var onLockTool: ((AnnotationTool, AnnotationCanvasView.ToolLockTrigger) -> Void)?
     var onAction: ((Action) -> Void)?
-    /// The keys the chips' tags name, as Settings › Shortcuts has them.
-    var shortcuts: EditorShortcuts = .shared {
-        didSet { showKeys() }
-    }
-    /// Whether Settings keep tools in hand, so that the tags offer no double-click to keep one.
-    var toolPreferences: EditorToolPreferences = .shared {
-        didSet { showKeys() }
-    }
 
     /// The rail's tools that in-place annotation offers, grouped and ordered as the editor's rail has them:
     /// pointing, drawing, words and numbers, hiding and showing. The picture's own group drops out.
     static let toolGroups: [[AnnotationTool]] = ToolRail.groups.map { $0.filter(\.isOfferedInPlace) }.filter { !$0.isEmpty }
 
     static let height: CGFloat = 42
-    private static let inset: CGFloat = 6
-    private static let chip: CGFloat = 30
-
-    private var container = NSView()
-    private let backing = NSView()
-    private let stack = NSStackView()
-    private var toolChips: [AnnotationTool: RailChip] = [:]
+    static let backgroundKey = EditorKey("b", modifiers: [.command, .shift])
+    /// Only drawing and editing tools scroll. The destination group and both finish buttons are fixed.
+    let toolsViewport = NSScrollView()
+    private let tools = NSStackView()
+    private let strip = NSStackView()
+    private lazy var earlier = scrollButton(forward: false)
+    private lazy var later = scrollButton(forward: true)
+    private lazy var toolsWidth = strip.widthAnchor.constraint(equalToConstant: 1)
+    private lazy var toolsHeight = toolsViewport.heightAnchor.constraint(equalToConstant: Self.chip)
+    private var pendingToolReveal = true
+    private var lastFit: (width: CGFloat, natural: CGSize, scale: CGFloat)?
+    private(set) var movesToTop = true
     private var actionChips: [Action: RailChip] = [:]
-    private var selected: AnnotationTool? = .select
-    private var isLocked = false
-    private var displayOptions: NSObjectProtocol?
-    private var shortcutsChange: NSObjectProtocol?
-    private var toolPreferencesChange: NSObjectProtocol?
-
     private let backgroundName: String?
     var appliesBackground = true {
         didSet { applyAppearance() }
     }
     var offersBackground: Bool {
         get { actionChips[.background]?.isHidden == false }
-        set { actionChips[.background]?.isHidden = !newValue }
+        set {
+            guard let chip = actionChips[.background], chip.isHidden == newValue else { return }
+            chip.isHidden = !newValue
+            lastFit = nil
+            showKeys()
+        }
     }
 
     var hasSelectChip: Bool { toolChips[.select] != nil }
     /// The actions on the bar, in their order, for tests.
     var shownActions: [Action] {
-        stack.arrangedSubviews.compactMap { view in actionChips.first { $0.value === view }?.key }
+        (tools.arrangedSubviews + stack.arrangedSubviews).compactMap { view in
+            actionChips.first { $0.value === view && !$0.value.isHidden }?.key
+        }
     }
     var selectedTool: AnnotationTool? { selected }
 
@@ -80,173 +78,165 @@ final class InPlaceToolbar: NSView {
     ///   - offersUpload: whether Upload stands after it, which it does only while a destination is set up.
     init(offersPin: Bool = false, offersUpload: Bool = false, backgroundName: String? = nil) {
         self.backgroundName = backgroundName
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = false
-        layer?.borderWidth = 0.5
-        layer?.shadowColor = .black
-        layer?.shadowOpacity = 0.16
-        layer?.shadowRadius = 10
-        layer?.shadowOffset = CGSize(width: 0, height: -3)
-
-        stack.orientation = .horizontal
-        stack.spacing = 2
+        super.init(orientation: .horizontal, selected: .select, label: String(localized: "Mark Up", bundle: .module))
         stack.alignment = .centerY
-        stack.edgeInsets = NSEdgeInsets(top: Self.inset, left: Self.inset, bottom: Self.inset, right: Self.inset)
+        tools.orientation = .horizontal
+        tools.alignment = .centerY
+        tools.spacing = stack.spacing
         for group in Self.toolGroups {
-            if !stack.arrangedSubviews.isEmpty { addDivider() }
-            for tool in group { stack.addArrangedSubview(makeToolChip(tool)) }
+            if !tools.arrangedSubviews.isEmpty { tools.addCapsuleDivider() }
+            for tool in group { tools.addArrangedSubview(makeToolChip(tool)) }
         }
-        addDivider()
-        for action in [Action.undo, .redo] { stack.addArrangedSubview(makeActionChip(action)) }
-        addDivider()
-        if backgroundName != nil { stack.addArrangedSubview(makeActionChip(.background)) }
-        var finishing: [Action] = [.openInEditor, .save]
+        tools.addCapsuleDivider()
+        for action in [Action.undo, .redo] { tools.addArrangedSubview(makeActionChip(action)) }
+        if backgroundName != nil { tools.addArrangedSubview(makeActionChip(.background)) }
+        tools.frame.size = tools.fittingSize
+        toolsViewport.drawsBackground = false
+        toolsViewport.borderType = .noBorder
+        toolsViewport.translatesAutoresizingMaskIntoConstraints = false
+        toolsViewport.documentView = tools
+        strip.orientation = .horizontal
+        strip.alignment = .centerY
+        strip.spacing = 0
+        strip.addArrangedSubview(earlier)
+        strip.addArrangedSubview(toolsViewport)
+        strip.addArrangedSubview(later)
+        earlier.isHidden = true
+        later.isHidden = true
+        toolsViewport.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(updateScrollButtons), name: NSView.boundsDidChangeNotification,
+                                               object: toolsViewport.contentView)
+        toolsWidth.constant = tools.frame.width
+        NSLayoutConstraint.activate([toolsWidth, toolsHeight])
+        stack.addArrangedSubview(strip)
+        stack.addCapsuleDivider()
+        var finishing: [Action] = [.moveControls, .openInEditor, .save]
         if offersPin { finishing.append(.pin) }
         if offersUpload { finishing.append(.upload) }
-        for action in finishing + [.cancel, .copy] { stack.addArrangedSubview(makeActionChip(action)) }
-        backing.wantsLayer = true
-        installContainer()
-        setAccessibilityElement(true)
-        setAccessibilityRole(.toolbar)
-        setAccessibilityLabel(String(localized: "Mark Up", bundle: .module))
-        applyAppearance()
-        shortcutsChange = NotificationCenter.default.addObserver(forName: EditorShortcuts.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.showKeys() }
-        }
-        toolPreferencesChange = NotificationCenter.default.addObserver(forName: EditorToolPreferences.didChange, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.showKeys() }
-        }
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    isolated deinit {
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
-        if let shortcutsChange { NotificationCenter.default.removeObserver(shortcutsChange) }
-        if let toolPreferencesChange { NotificationCenter.default.removeObserver(toolPreferencesChange) }
+        for action in finishing { stack.addArrangedSubview(makeActionChip(action)) }
+        stack.addCapsuleDivider()
+        for action in [Action.cancel, .copy] { stack.addArrangedSubview(makeActionChip(action)) }
+        updateSurface()
     }
 
     override var fittingSize: NSSize {
-        CGSize(width: stack.fittingSize.width, height: Self.height)
+        CGSize(width: stack.fittingSize.width, height: Self.height + toolsHeight.constant - Self.chip)
     }
 
-    /// Glass, or a solid capsule with Reduce Transparency; swapped when the setting changes.
-    private func installContainer() {
-        let wantsSolid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let isSolid = !GlassSurface.isGlass(container) && container.superview != nil
-        guard container.superview == nil || wantsSolid != isSolid else { return }
-        container.removeFromSuperview()
-        stack.removeFromSuperview()
-        backing.removeFromSuperview()
-        container = GlassSurface.makeContainer(reduceTransparency: wantsSolid)
-        GlassSurface.install(content: stack, backing: backing, in: container)
-        addSubview(container, positioned: .below, relativeTo: nil)
-        needsLayout = true
-    }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
-        displayOptions = nil
-        guard window != nil else { return }
-        displayOptions = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.installContainer()
-                self?.applyAppearance()
+    /// Reserve the actual localized button widths before sizing the scrollable part.
+    func fit(within width: CGFloat) {
+        let natural = tools.fittingSize
+        let scale = window?.backingScaleFactor ?? 0
+        guard lastFit?.width != width || lastFit?.natural != natural || lastFit?.scale != scale else { return }
+        lastFit = (width, natural, scale)
+        let fixed = stack.fittingSize.width - toolsWidth.constant
+        let available = max(Self.chip, floor(width - fixed))
+        let scrolls = natural.width > available
+        let arrows = scrolls && available >= 2 * CapsuleChip.side + Self.chip
+        if earlier.isHidden == arrows {
+            earlier.isHidden = !arrows
+            later.isHidden = !arrows
+        }
+        let style: NSScroller.Style = arrows ? .overlay : .legacy
+        if toolsViewport.scrollerStyle != style { toolsViewport.scrollerStyle = style }
+        if tools.frame.size != natural { tools.frame.size = natural }
+        var stripWidth = min(natural.width, available)
+        if arrows {
+            // End the initial page at a button boundary, never in the middle of a glyph.
+            tools.layoutSubtreeIfNeeded()
+            let limit = available - 2 * CapsuleChip.side
+            if let last = tools.arrangedSubviews.last(where: { $0 is RailChip && !$0.isHidden && $0.frame.maxX <= limit }) {
+                stripWidth = max(Self.chip, last.frame.maxX) + 2 * CapsuleChip.side
             }
         }
+        toolsWidth.constant = stripWidth
+        toolsHeight.constant = Self.chip + (scrolls && !arrows ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0)
+        if toolsViewport.hasHorizontalScroller != scrolls { toolsViewport.hasHorizontalScroller = scrolls }
+        updateScrollButtons()
+    }
+
+    /// A mouse without horizontal scrolling can still reach every tool. Move a page at a
+    /// time with one tool of overlap so the chip clipped at the edge is always revealed.
+    private func scrollButton(forward: Bool) -> CapsuleChip {
+        let label = forward ? String(localized: "Next Tools", bundle: .module) : String(localized: "Previous Tools", bundle: .module)
+        let image = NSImage(systemSymbolName: forward ? "chevron.right" : "chevron.left", accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold)) ?? NSImage()
+        let chip = CapsuleChip(image: image) { [weak self] in
+            guard let self else { return }
+            let visible = toolsViewport.documentVisibleRect
+            let distance = max(Self.chip, visible.width - Self.chip)
+            let x = visible.minX + (forward ? distance : -distance)
+            let clip = toolsViewport.contentView
+            clip.scroll(to: CGPoint(x: max(0, min(x, tools.frame.width - visible.width)), y: 0))
+            toolsViewport.reflectScrolledClipView(clip)
+            updateScrollButtons()
+        }
+        chip.setAccessibilityLabel(label)
+        chip.toolTip = label
+        return chip
+    }
+
+    @objc private func updateScrollButtons() {
+        guard !earlier.isHidden else { return }
+        let visible = toolsViewport.documentVisibleRect
+        let hasEarlier = visible.minX > 0
+        let hasLater = visible.maxX < tools.frame.width
+        if earlier.isEnabled != hasEarlier { earlier.isEnabled = hasEarlier }
+        if later.isEnabled != hasLater { later.isEnabled = hasLater }
     }
 
     override func layout() {
         super.layout()
-        let radius = bounds.height / 2
-        container.frame = bounds
-        GlassSurface.layout(container: container, backing: backing, cornerRadius: radius)
-        stack.frame = GlassSurface.contentBounds(of: container, backing: backing)
-        layer?.cornerRadius = radius
-        layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        if pendingToolReveal { revealSelectedTool() }
+        updateScrollButtons()
+    }
+
+    func setMoveTarget(top: Bool) {
+        guard let chip = actionChips[.moveControls], top != movesToTop || chip.toolTip == moveTitle else { return }
+        movesToTop = top
+        let title = moveTitle
+        chip.setAccessibilityLabel(title)
+        chip.toolTip = title + "\n" + String(localized: "Press ⌥Tab on the canvas to open the tools menu.", bundle: .module)
+    }
+
+    private var moveTitle: String {
+        movesToTop ? String(localized: "Move Controls to Top", bundle: .module)
+                   : String(localized: "Move Controls to Bottom", bundle: .module)
     }
 
     /// Marks the tool in hand; nil defaults to `.select` (the selection itself or its marks are adjusted then).
     func select(_ tool: AnnotationTool?, locked: Bool = false) {
-        let active = tool ?? .select
-        selected = active
-        isLocked = locked && active.isPutDownAfterMark
-        for (candidate, chip) in toolChips {
-            let chipLocked = candidate == active && isLocked
-            chip.setAccessibilityValue(chipLocked ? String(localized: "Locked", bundle: .module) : nil)
-            if candidate.isPutDownAfterMark {
-                let actionName = chipLocked
-                    ? String(localized: "Unlock Tool", bundle: .module)
-                    : String(localized: "Lock Tool", bundle: .module)
-                chip.setAccessibilityCustomActions([NSAccessibilityCustomAction(name: actionName) { [weak self] in
-                    self?.onLockTool?(candidate)
-                    return true
-                }])
+        selectTool(tool ?? .select, locked: locked) { [weak self] in self?.onLockTool?($0, .accessibility) }
+        pendingToolReveal = true
+        revealSelectedTool()
+    }
+
+    private func revealSelectedTool() {
+        // During setup the clip view can be zero-width. Scrolling then drops the entire
+        // first group off the left side even when there is room for the selected tool.
+        guard window != nil, toolsViewport.contentSize.width >= Self.chip, let chip = toolChips[selected] else { return }
+        pendingToolReveal = false
+        chip.scrollToVisible(chip.bounds)
+    }
+
+    override func styleChips(highlight: CGColor, hover: CGColor, contrast: Bool) {
+        super.styleChips(highlight: highlight, hover: hover, contrast: contrast)
+        for (action, chip) in actionChips {
+            let enabled = switch action {
+            case .undo: canUndo
+            case .redo: canRedo
+            default: true
             }
+            chip.isEnabled = enabled
+            if action == .background {
+                chip.state = appliesBackground ? .on : .off
+                chip.contentTintColor = appliesBackground ? .controlAccentColor : .labelColor
+                chip.layer?.backgroundColor = appliesBackground ? highlight : chip.isHovered ? hover : .clear
+                continue
+            }
+            chip.contentTintColor = !enabled ? .tertiaryLabelColor : .labelColor
+            chip.layer?.backgroundColor = enabled && chip.isHovered ? hover : action == .copy ? highlight : .clear
         }
-        applyAppearance()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyAppearance()
-    }
-
-    /// Resolved for this view's appearance, and again when it or the accessibility display options
-    /// change. Increase Contrast gives the capsule a firm edge and the chips firmer fills.
-    private func applyAppearance() {
-        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            GlassSurface.setBackgroundColor(NSColor.windowBackgroundColor.cgColor, container: container, backing: backing)
-            let dark = effectiveAppearance.isDark
-            layer?.borderWidth = contrast ? 1 : 0.5
-            layer?.borderColor = contrast ? (dark ? CGColor(gray: 1, alpha: 0.5) : CGColor(gray: 0, alpha: 0.35)) : NSColor.separatorColor.cgColor
-            let highlight = Theme.ChipFill.selectedColor(dark: dark, contrast: contrast)
-            let hover = Theme.ChipFill.hoverColor(dark: dark, contrast: contrast)
-            for (tool, chip) in toolChips {
-                let isSelected = tool == selected
-                let locked = isSelected && isLocked
-                chip.state = isSelected ? .on : .off
-                chip.contentTintColor = isSelected ? .controlAccentColor : .labelColor
-                chip.layer?.backgroundColor = isSelected ? highlight : chip.isHovered ? hover : .clear
-                chip.layer?.borderWidth = locked ? (contrast ? 2 : 1.5) : 0
-                chip.layer?.borderColor = locked ? NSColor.controlAccentColor.cgColor : nil
-            }
-            for (action, chip) in actionChips {
-                let enabled = switch action {
-                case .undo: canUndo
-                case .redo: canRedo
-                default: true
-                }
-                chip.isEnabled = enabled
-                if action == .background {
-                    chip.state = appliesBackground ? .on : .off
-                    chip.contentTintColor = appliesBackground ? .controlAccentColor : .labelColor
-                    chip.layer?.backgroundColor = appliesBackground ? highlight : chip.isHovered ? hover : .clear
-                    continue
-                }
-                // Copy is what finishing means here: its check carries the accent.
-                chip.contentTintColor = !enabled ? .tertiaryLabelColor : action == .copy ? .controlAccentColor : .labelColor
-                chip.layer?.backgroundColor = enabled && chip.isHovered ? hover : .clear
-            }
-        }
-    }
-
-    private func addDivider() {
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        divider.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        if let last = stack.arrangedSubviews.last { stack.setCustomSpacing(6, after: last) }
-        stack.addArrangedSubview(divider)
-        stack.setCustomSpacing(6, after: divider)
     }
 
     private func makeToolChip(_ tool: AnnotationTool) -> RailChip {
@@ -256,7 +246,7 @@ final class InPlaceToolbar: NSView {
         )
         chip.setButtonType(.onOff)
         if tool.isPutDownAfterMark {
-            chip.onDoubleClick = { [weak self] in self?.onLockTool?(tool) }
+            chip.onDoubleClick = { [weak self] in self?.onLockTool?(tool, .doubleClick) }
         }
         toolChips[tool] = chip
         return chip
@@ -266,6 +256,7 @@ final class InPlaceToolbar: NSView {
         let (symbol, name, help): (String, String, String) = switch action {
         case .undo: ("arrow.uturn.backward", String(localized: "Undo", bundle: .module), String(localized: "Undo (⌘Z)", bundle: .module))
         case .redo: ("arrow.uturn.forward", String(localized: "Redo", bundle: .module), String(localized: "Redo (⇧⌘Z)", bundle: .module))
+        case .moveControls: ("arrow.up.and.down", moveTitle, moveTitle)
         case .background: (
             "square.on.square", String(localized: "Screenshot background", bundle: .module),
             String(localized: "Apply “\(backgroundName ?? "")” to this screenshot (⇧⌘B)", bundle: .module)
@@ -275,9 +266,9 @@ final class InPlaceToolbar: NSView {
         case .pin: ("pin", String(localized: "Pin to Screen", bundle: .module), String(localized: "Pin over the selection (⇧⌘P)", bundle: .module))
         case .upload: ("icloud.and.arrow.up", String(localized: "Upload", bundle: .module), String(localized: "Upload to the default destination (⇧⌘U)", bundle: .module))
         case .cancel: ("xmark", String(localized: "Cancel", bundle: .module), String(localized: "Cancel (Esc)", bundle: .module))
-        case .copy: ("checkmark", String(localized: "Copy", bundle: .module), String(localized: "Copy and finish (Return)", bundle: .module))
+        case .copy: ("doc.on.doc", String(localized: "Copy", bundle: .module), String(localized: "Copy and finish (Return)", bundle: .module))
         }
-        let chip = makeChip(symbol: symbol, name: name, help: help)
+        let chip = makeChip(symbol: symbol, name: name, help: help, labeled: action == .cancel || action == .copy)
         chip.setButtonType(action == .background ? .onOff : .momentaryChange)
         actionChips[action] = chip
         return chip
@@ -289,29 +280,62 @@ final class InPlaceToolbar: NSView {
             ?? String(localized: "Save to the export folder", bundle: .module)
     }
 
-    /// Names in the chips' tags the keys that pick the tools and save now.
-    private func showKeys() {
-        for (tool, chip) in toolChips {
-            chip.toolTip = tool.help(key: shortcuts.key(for: tool.shortcut), keepsToolsInHand: toolPreferences.keepsToolsInHand)
-        }
-        actionChips[.save]?.toolTip = Self.saveHelp(key: shortcuts.key(for: .save))
+    override func displayedKey(for action: EditorShortcut) -> EditorKey? {
+        guard let key = super.displayedKey(for: action) else { return nil }
+        return offersBackground && key == Self.backgroundKey ? nil : key
     }
 
-    private func makeChip(symbol: String, name: String, help: String) -> RailChip {
+    /// Names in the chips' tags the keys that pick the tools and save now.
+    override func showKeys() {
+        super.showKeys()
+        actionChips[.save]?.toolTip = Self.saveHelp(key: displayedKey(for: .save))
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        func add(_ chip: RailChip, key: EditorKey? = nil) {
+            let item = menu.addItem(withTitle: chip.accessibilityLabel() ?? "", action: #selector(chooseFromMenu(_:)),
+                                    keyEquivalent: key?.character ?? "")
+            item.keyEquivalentModifierMask = key?.modifiers ?? []
+            item.target = self
+            item.representedObject = chip
+            item.image = chip.image
+            item.state = chip.state
+        }
+        if let move = actionChips[.moveControls] { add(move); menu.addItem(.separator()) }
+        addLockAction(to: menu)
+        for tool in Self.toolGroups.joined() {
+            if let chip = toolChips[tool] { add(chip, key: displayedKey(for: tool.shortcut)) }
+        }
+        menu.addItem(.separator())
+        for action in shownActions where action != .moveControls {
+            guard let chip = actionChips[action], chip.isEnabled else { continue }
+            let key: EditorKey? = switch action {
+            case .undo: EditorKey("z", modifiers: .command)
+            case .redo: EditorKey("z", modifiers: [.shift, .command])
+            case .background: Self.backgroundKey
+            case .openInEditor: EditorKey("e", modifiers: .command)
+            case .save: displayedKey(for: .save)
+            case .pin: EditorKey("p", modifiers: [.shift, .command])
+            case .upload: EditorKey("u", modifiers: [.shift, .command])
+            case .copy: displayedKey(for: .copy)
+            case .cancel, .moveControls: nil
+            }
+            add(chip, key: key)
+        }
+        return menu
+    }
+
+    @objc private func chooseFromMenu(_ sender: NSMenuItem) {
+        (sender.representedObject as? RailChip)?.performClick(nil)
+    }
+
+    private func makeChip(symbol: String, name: String, help: String, labeled: Bool = false) -> RailChip {
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
         let chip = RailChip(image: image ?? NSImage(), target: self, action: #selector(clicked(_:)))
         chip.onHover = { [weak self] _ in self?.applyAppearance() }
-        chip.isBordered = false
-        chip.imagePosition = .imageOnly
-        chip.contentTintColor = .labelColor
-        chip.wantsLayer = true
-        chip.layer?.cornerRadius = Self.chip / 2
-        chip.toolTip = help
-        chip.setAccessibilityLabel(name)
-        chip.translatesAutoresizingMaskIntoConstraints = false
-        chip.widthAnchor.constraint(equalToConstant: Self.chip).isActive = true
-        chip.heightAnchor.constraint(equalToConstant: Self.chip).isActive = true
+        chip.configure(side: Self.chip, name: name, help: help, labeled: labeled)
         return chip
     }
 

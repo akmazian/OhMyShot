@@ -108,7 +108,6 @@ extension QuickAccessController {
         } else {
             item.savedURL = nil
             item.ownedFile = item.ownedFile ?? items[index].ownedFile
-            stack?.markUnsaved(item.id)
         }
         rememberSavedCopies(for: item)
         replaceVisibleCard(item, at: index)
@@ -128,9 +127,12 @@ extension QuickAccessController {
     public func pictureChanged(_ entry: HistoryItem, savedCopyIsStale: Bool, thumbnail: @escaping () async -> CGImage?) -> Task<Void, Never>? {
         pruneSavedCopiesIfNeeded()
         // A capture without a card forgets its saved copy too, so a card restored later offers Save again.
-        if savedCopyIsStale, var copies = savedCopiesByID[entry.id] {
-            copies.saved = nil
-            setSavedCopies(copies, for: entry.id)
+        if savedCopyIsStale {
+            invalidateActions(for: entry.id)
+            if var copies = savedCopiesByID[entry.id] {
+                copies.saved = nil
+                setSavedCopies(copies, for: entry.id)
+            }
         }
         guard let card = visibleOrRecentlyClosedItem(entry.id) else { return nil }
         update(QuickAccessItem(entry, fileURL: card.fileURL, thumbnail: Self.hiddenThumbnail, displayID: card.displayID), keepsSaved: !savedCopyIsStale)
@@ -149,57 +151,69 @@ extension QuickAccessController {
     /// Marks a capture saved on its card: a copy of it is at `url`, so the card is not saved again when it closes by itself.
     /// `byCard`: the card saved it itself, and its Move to Trash takes it with the capture. A copy saved elsewhere (from the
     /// editor or Capture History) is not the card's to take: its Trash leaves it, and takes only a copy of its own, if any.
-    /// A stale external copy never marks the capture saved or clears a failure; it invalidates a matching saved URL and relinquishes matching card ownership.
+    /// An outdated copy cannot mark the capture saved or clear a failure. The card still owns an export it made itself.
     public func markSaved(_ id: UUID, at url: URL, byCard: Bool = false, isCurrent: Bool = true) {
+        markSaved(id, file: QuickAccessItem.SavedFile(url), byCard: byCard, isCurrent: isCurrent)
+    }
+
+    /// Keep the identity observed when the write returned, including across receipt presentation.
+    func markSaved(_ id: UUID, file: QuickAccessItem.SavedFile, byCard: Bool, isCurrent: Bool) {
+        let url = file.url
         pruneSavedCopiesIfNeeded()
-        if let history, history.item(id: id) == nil {
+        let entry = history?.item(id: id)
+        if history != nil, entry == nil {
             savedCopiesByID[id] = nil
             return
         }
         let currentItem = visibleOrRecentlyClosedItem(id)
-        let currentOwned = currentItem?.ownedFile ?? savedCopiesByID[id]?.owned
+        // An editor or pin can report a save without going through the card's Save action.
+        // The working file itself cannot be the independent copy that releases recovery.
+        if let primary = currentItem?.fileURL ?? entry.flatMap({ history?.fileURL(for: $0) }),
+           Self.sameFileURL(url, primary) { return }
+        var copies = SavedCopies(
+            saved: currentItem?.savedFile ?? savedCopiesByID[id]?.saved,
+            owned: currentItem?.ownedFile ?? savedCopiesByID[id]?.owned
+        )
+        let replacesOwned = copies.owned.map { Self.sameFileURL(url, $0.url) } ?? false
         if !isCurrent {
-            guard !byCard else { return }
-            let currentSaved = currentItem?.savedFile ?? savedCopiesByID[id]?.saved
-            invalidateReplacedCopies(at: url, for: id, previous: .init(saved: currentSaved, owned: currentOwned))
+            let replacesSaved = copies.saved.map { Self.sameFileURL(url, $0.url) } ?? false
+            if byCard {
+                guard currentItem != nil || history != nil else { return }
+                // A newer, still-valid export wins over a late result for an earlier picture.
+                if replacesSaved, copies.saved?.validatedURL != nil { return }
+                if copies.saved == nil || copies.owned == nil || replacesOwned {
+                    copies.owned = file
+                }
+            } else {
+                guard replacesSaved || replacesOwned else { return }
+                if replacesOwned { copies.owned = nil }
+            }
+            if replacesSaved { copies.saved = nil }
+            recordCopies(copies, for: id)
             return
         }
-        let saved = QuickAccessItem.SavedFile(url)
-        var copies = SavedCopies(saved: saved, owned: byCard ? saved : currentOwned)
-        if !byCard, let owned = copies.owned, Self.sameFileURL(url, owned.url) {
-            copies.owned = nil
-        }
-        recordCurrentCopies(copies, for: id, at: url)
-    }
-
-    private func recordCurrentCopies(_ copies: SavedCopies, for id: UUID, at url: URL) {
-        setSavedCopies(copies, for: id)
-        if let index = items.firstIndex(where: { $0.id == id }) {
-            items[index].savedFile = copies.saved
-            items[index].ownedFile = copies.owned
-            stack?.markSaved(id, at: url)
+        copies.saved = file
+        if byCard { copies.owned = copies.saved }
+        else if replacesOwned { copies.owned = nil }
+        recordCopies(copies, for: id)
+        if copies.saved?.validatedURL != nil {
             clearFailure(for: id)
-        } else if let index = recentlyClosed.firstIndex(where: { $0.item.id == id }) {
-            recentlyClosed[index].item.savedFile = copies.saved
-            recentlyClosed[index].item.ownedFile = copies.owned
+            resolveSavedCapture(id)
         }
     }
 
-    private func invalidateReplacedCopies(at url: URL, for id: UUID, previous: SavedCopies) {
-        let replacesSavedCopy = previous.saved.map { Self.sameFileURL(url, $0.url) } ?? false
-        let replacesOwnedCopy = previous.owned.map { Self.sameFileURL(url, $0.url) } ?? false
-        guard replacesSavedCopy || replacesOwnedCopy else { return }
-        let copies = SavedCopies(
-            saved: replacesSavedCopy ? nil : previous.saved,
-            owned: replacesOwnedCopy ? nil : previous.owned
-        )
+    /// A replaced primary is no longer the picture backed by a previous receipt.
+    func invalidateSavedCopy(of item: QuickAccessItem) {
+        if item.savedFile != nil { update(item, keepsSaved: false) }
+    }
+
+    private func recordCopies(_ copies: SavedCopies, for id: UUID) {
         setSavedCopies(copies, for: id)
         if let index = items.firstIndex(where: { $0.id == id }) {
             items[index].savedFile = copies.saved
             items[index].ownedFile = copies.owned
-            if replacesSavedCopy { stack?.markUnsaved(id) }
-        }
-        if let index = recentlyClosed.firstIndex(where: { $0.item.id == id }) {
+            stack?.replace(items[index])
+        } else if let index = recentlyClosed.firstIndex(where: { $0.item.id == id }) {
             recentlyClosed[index].item.savedFile = copies.saved
             recentlyClosed[index].item.ownedFile = copies.owned
         }
@@ -208,7 +222,7 @@ extension QuickAccessController {
     /// Brings back the card moved to the Trash last while it waits to go, or else the most recently closed card
     /// whose capture still exists (clearing a saved URL whose file was removed from disk).
     public func restoreRecentlyClosed() {
-        if undoTrash() { return }
+        if restorePendingTrash() { return }
         guard var item = takeRecentlyClosed() else { return }
         if item.savedFile != nil, item.validatedSavedURL == nil {
             item.savedURL = nil
@@ -217,7 +231,7 @@ extension QuickAccessController {
                 setSavedCopies(copies, for: item.id)
             }
         }
-        add(item)
+        place(item, revealing: true)
     }
 
     func takeRecentlyClosed() -> QuickAccessItem? {

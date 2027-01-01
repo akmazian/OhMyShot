@@ -19,6 +19,7 @@ final class PinView: NSView, NSDraggingSource {
     /// A text card's scrollable container and text view, which selects and opens links.
     let textScrollView: PinTextScrollView?
     let textView: PinTextView?
+    private var previewAction: CardButton?
     /// What the reading shows when nothing else is: a color's hex.
     private var restingReading: String?
     private let ring = CALayer()
@@ -40,8 +41,9 @@ final class PinView: NSView, NSDraggingSource {
     private var textReading: Task<Void, Never>?
     /// Live Text over the picture, once VisionKit has found text or a code in it.
     private var liveText: ImageAnalysisOverlayView?
+    private var copyTextAction: NSAccessibilityCustomAction?
     private var readingFade: Task<Void, Never>?
-    private var displayOptions: NSObjectProtocol?
+    private let displayOptions = DisplayOptionsObserver()
 
     var isFocused = false {
         didSet { if isFocused != oldValue { updateRing() } }
@@ -97,6 +99,15 @@ final class PinView: NSView, NSDraggingSource {
                 addSubview(textScrollView)
                 textView.delegate = self
                 textView.onCopy = { [weak self] text in self?.pinWindow?.copySelectedText(text) }
+                if textView.isTruncated {
+                    let action = CardButton(style: .chip, title: String(localized: "Preview only · Copy All Text", bundle: .module),
+                                            symbolName: "doc.on.doc")
+                    action.target = self
+                    action.action = #selector(copyAllPinText)
+                    action.toolTip = String(localized: "Copy the full text, including the part beyond this preview.", bundle: .module)
+                    previewAction = action
+                    addSubview(action)
+                }
             }
         case .color(let color):
             // Translucent colors over the checkerboard, so the value never seems more solid than it is.
@@ -148,8 +159,16 @@ final class PinView: NSView, NSDraggingSource {
             action(String(localized: "Recognize Text", bundle: .module)) { $0.recognizePinText() }
         case .text(let text):
             setAccessibilityRole(.staticText)
-            setAccessibilityLabel(String(localized: "Text pin: \(PinText.displayed(text))", bundle: .module))
-            action(String(localized: "Copy", bundle: .module)) { $0.copyPin() }
+            let preview = PinText.scrollableDisplayed(text)
+            let label = String(localized: "Text pin: \(preview)", bundle: .module)
+            if textView?.isTruncated == true {
+                setAccessibilityLabel(String(localized: "Preview only", bundle: .module) + ". " + label)
+                action(String(localized: "Copy Preview", bundle: .module)) { $0.copyPin() }
+                action(String(localized: "Copy All Text", bundle: .module)) { $0.copyAllPinText() }
+            } else {
+                setAccessibilityLabel(label)
+                action(String(localized: "Copy", bundle: .module)) { $0.copyPin() }
+            }
         case .color(let color):
             setAccessibilityRole(.image)
             setAccessibilityLabel(String(localized: "Color pin, \(color.hex)", bundle: .module))
@@ -174,7 +193,6 @@ final class PinView: NSView, NSDraggingSource {
     }
 
     isolated deinit {
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
         textReading?.cancel()
     }
 
@@ -184,16 +202,9 @@ final class PinView: NSView, NSDraggingSource {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
-        displayOptions = nil
-        guard window != nil else { return }
-        displayOptions = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.apply(self.look)
-            }
+        displayOptions.update(attached: window != nil) { [weak self] in
+            guard let self else { return }
+            self.apply(self.look)
         }
     }
 
@@ -271,7 +282,15 @@ final class PinView: NSView, NSDraggingSource {
         liveText?.setContentsRectNeedsUpdate()
         if let textScrollView, let textView {
             let zoom = pinWindow?.zoom ?? 1
-            let insetBounds = bounds.insetBy(dx: PinText.padding.width * zoom, dy: PinText.padding.height * zoom)
+            var insetBounds = bounds.insetBy(dx: PinText.padding.width * zoom, dy: PinText.padding.height * zoom)
+            if let previewAction {
+                let height = min(previewAction.intrinsicContentSize.height, insetBounds.height / 2)
+                let width = min(previewAction.intrinsicContentSize.width, insetBounds.width)
+                previewAction.frame = CGRect(x: (bounds.width - width) / 2, y: insetBounds.minY, width: width, height: height)
+                let reserved = min(height + 6, insetBounds.height / 2)
+                insetBounds.origin.y += reserved
+                insetBounds.size.height -= reserved
+            }
             textScrollView.frame = insetBounds
             let docWidth = max(insetBounds.width, 1)
             let scaledContentHeight = textView.contentHeight * zoom
@@ -342,6 +361,10 @@ final class PinView: NSView, NSDraggingSource {
         textReading = nil
         liveText?.removeFromSuperview()
         liveText = nil
+        if let copyTextAction {
+            setAccessibilityCustomActions(accessibilityCustomActions()?.filter { $0 !== copyTextAction })
+            self.copyTextAction = nil
+        }
         setAccessibilityLabel(String(localized: "Pin, \(Int(CGFloat(image.width) / scale)) by \(Int(CGFloat(image.height) / scale)) points", bundle: .module))
         needsLayout = true
         if hadTextReading {
@@ -515,12 +538,14 @@ final class PinView: NSView, NSDraggingSource {
         addSubview(overlay, positioned: .below, relativeTo: lockMark)
         liveText = overlay
         // VoiceOver can take the text the screen shows.
+        guard analysis.hasResults(for: .text), !overlay.text.isEmpty else { return }
         let copyText = NSAccessibilityCustomAction(name: String(localized: "Copy Text", bundle: .module)) { [weak self] in
             guard let self, let text = self.liveText?.text, !text.isEmpty else { return false }
             self.pinWindow?.copySelectedText(text)
             return true
         }
         var actions = accessibilityCustomActions() ?? []
+        copyTextAction = copyText
         actions.insert(copyText, at: min(1, actions.count))
         setAccessibilityCustomActions(actions)
         if case .image(let image, let pictureScale) = content {
@@ -755,6 +780,8 @@ final class PinView: NSView, NSDraggingSource {
         makeGroupMenu()?.popUp(beside: moreButton, outside: self)
     }
 
+    @objc private func copyAllPinText() { pinWindow?.copyAllPinText() }
+
     @objc private func closeClicked() {
         pinWindow?.closePin()
     }
@@ -790,7 +817,7 @@ final class PinView: NSView, NSDraggingSource {
             } else {
                 menu.addItem(item(String(localized: "Copy", bundle: .module), "doc.on.doc", key: "c") { pin.copyPin() })
             }
-            if !afterLiveText, liveText != nil {
+            if !afterLiveText, copyTextAction != nil {
                 menu.addItem(item(String(localized: "Select All Text", bundle: .module), "character.cursor.ibeam", key: "a") { [weak self] in self?.selectAllText() })
             }
             menu.addItem(item(String(localized: "Save", bundle: .module), "square.and.arrow.down", key: "s") { pin.savePin() })
@@ -815,7 +842,16 @@ final class PinView: NSView, NSDraggingSource {
             menu.addItem(transformItem)
         case .text:
             let selection = textView?.selectionToCopy != nil
-            if afterLiveText {
+            if textView?.isTruncated == true {
+                if !afterLiveText {
+                    if selection {
+                        menu.addItem(item(String(localized: "Copy Selection", bundle: .module), "doc.on.doc", key: "c") { [weak self] in self?.copySelectedText() })
+                    } else {
+                        menu.addItem(item(String(localized: "Copy Preview", bundle: .module), "doc.on.doc", key: "c") { pin.copyPin() })
+                    }
+                }
+                menu.addItem(item(String(localized: "Copy All Text", bundle: .module), "doc.plaintext") { pin.copyAllPinText() })
+            } else if afterLiveText {
                 menu.addItem(item(String(localized: "Copy All Text", bundle: .module), "doc.plaintext", key: selection ? "" : "c") { pin.copyPin() })
             } else if selection {
                 menu.addItem(item(String(localized: "Copy", bundle: .module), "doc.on.doc", key: "c") { [weak self] in self?.copySelectedText() })
@@ -824,7 +860,8 @@ final class PinView: NSView, NSDraggingSource {
                 menu.addItem(item(String(localized: "Copy Text", bundle: .module), "doc.plaintext", key: "c") { pin.copyPin() })
             }
             if !afterLiveText {
-                menu.addItem(item(String(localized: "Select All Text", bundle: .module), "character.cursor.ibeam", key: "a") { [weak self] in self?.selectAllText() })
+                let title = textView?.isTruncated == true ? String(localized: "Select Preview", bundle: .module) : String(localized: "Select All Text", bundle: .module)
+                menu.addItem(item(title, "character.cursor.ibeam", key: "a") { [weak self] in self?.selectAllText() })
             }
         case .color(let color):
             menu.addItem(item(String(localized: "Copy Hex", bundle: .module), "number", key: "c") { pin.copyPin() })

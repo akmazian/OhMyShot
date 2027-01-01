@@ -52,7 +52,6 @@ public final class CameraRecorder: NSObject, AVCaptureVideoDataOutputSampleBuffe
         connection.isVideoMirrored = false
     }
 
-    /// The frames written so far, for scripted checks.
     public var framesReceived: Int {
         lock.withLock { frames }
     }
@@ -66,6 +65,12 @@ public final class CameraRecorder: NSObject, AVCaptureVideoDataOutputSampleBuffe
     public func resume(at time: CMTime) {
         queue.async { [writer] in
             writer.assumeIsolated { $0.resume(at: time) }
+        }
+    }
+
+    public func requestStop(at time: CMTime) {
+        queue.async { [writer] in
+            writer.assumeIsolated { $0.stopAcceptingSamples(at: time) }
         }
     }
 

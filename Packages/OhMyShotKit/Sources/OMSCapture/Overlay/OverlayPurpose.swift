@@ -1,7 +1,6 @@
 import Foundation
+import OMSCore
 
-/// What each purpose of the overlay does differently, said once: the controller and each display's view ask these,
-/// never which purposes they are, so a purpose added later is asked about each of them where it is declared.
 extension OverlayController.Purpose {
     /// What is chosen is taken as a picture of the screen: Capture Area and Annotate Area. Only these keep the pointer in
     /// a frozen frame and show the actual-size lens when Settings choose it.
@@ -103,11 +102,45 @@ extension OverlayController.Purpose {
         }
     }
 
+    /// An area being chosen may snap to the windows and parts under the pointer: every purpose that chooses one.
+    var snapsToElements: Bool {
+        switch self {
+        case .screenshot, .text, .annotate, .record, .scroll: true
+        case .color, .measure: false
+        }
+    }
+
     /// Shift-clicks choose several windows at once.
     var choosesSeveralWindows: Bool {
         switch self {
         case .screenshot, .text, .annotate: true
         case .color, .measure, .record, .scroll: false
+        }
+    }
+
+    /// The system's own crosshair marks the pointer, never trailing it, where the overlay draws no lens over it: for
+    /// text, for any area with no magnifier, and with the square one where the screen is live and has no pixels for it.
+    func showsSystemCrosshair(with style: CaptureLoupeStyle) -> Bool {
+        switch self {
+        case .text: true
+        case .screenshot, .annotate: style == .off
+        case .record, .scroll: style == .off || style == .square
+        case .color, .measure: false
+        }
+    }
+
+    /// The magnifier shown: the one chosen, or the one that comes with the guide lines while Command brings them up.
+    func loupeStyle(
+        _ chosen: CaptureLoupeStyle, withCommand: CaptureLoupeStyle, guideLines: CaptureGuideLines, commandHeld: Bool
+    ) -> CaptureLoupeStyle {
+        guideLines == .whileCommandHeld && commandHeld && takesPicture ? withCommand : chosen
+    }
+
+    /// Guide Lines are for lining up an area's edges.
+    var showsGuideLines: Bool {
+        switch self {
+        case .screenshot, .annotate, .record, .scroll: true
+        case .text, .color, .measure: false
         }
     }
 

@@ -40,10 +40,12 @@ final class FirstCaptureHintController {
     var debugCardFrame: CGRect { panel.frame.insetBy(dx: Self.margin, dy: Self.margin) }
     #endif
 
-    init(captureID: UUID, isCopied: Bool, isSaved: Bool, close: @escaping () -> Void) {
+    init(captureID: UUID, isCopied: Bool, isSaved: Bool, skippedAutomaticUpload: Bool = false, close: @escaping () -> Void) {
         self.captureID = captureID
         panel = FirstCaptureHintPanel()
-        content = NSHostingController(rootView: FirstCaptureHintView(isCopied: isCopied, isSaved: isSaved, close: close))
+        content = NSHostingController(rootView: FirstCaptureHintView(
+            isCopied: isCopied, isSaved: isSaved, skippedAutomaticUpload: skippedAutomaticUpload, close: close
+        ))
         content.sizingOptions = []
         panel.contentViewController = content
         panel.onDismiss = close
@@ -53,7 +55,10 @@ final class FirstCaptureHintController {
         place(near: card)
         if lease == nil { lease = ActiveResources.shared.acquire(.window) }
         panel.orderFrontRegardless()
-        VoiceOver.announce(String(localized: "Your first capture is ready. Copy, save, or annotate it using its Quick Access card.", bundle: .module), from: panel)
+        let message = content.rootView.skippedAutomaticUpload
+            ? String(localized: "Practice screenshot ready. Automatic upload was skipped.", bundle: .module)
+            : String(localized: "Your first capture is ready. Copy, save, or annotate it using its Quick Access card.", bundle: .module)
+        VoiceOver.announce(message, from: panel)
     }
 
     func place(near card: CGRect) {
@@ -84,16 +89,11 @@ private final class FirstCaptureHintPanel: NSPanel {
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        isOpaque = false
-        backgroundColor = .clear
+        PinnedWindow.configure(self)
         // The card draws the floating card's shadow itself, as the Quick Access card beside it does.
         hasShadow = false
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
-        isReleasedWhenClosed = false
-        animationBehavior = .none
         title = String(localized: "Your First Capture", bundle: .module)
     }
 
@@ -109,6 +109,7 @@ private struct FirstCaptureHintView: View {
     static let width: CGFloat = 320
     let isCopied: Bool
     let isSaved: Bool
+    let skippedAutomaticUpload: Bool
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -120,7 +121,9 @@ private struct FirstCaptureHintView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 17)).foregroundStyle(.green).accessibilityHidden(true)
-                Text("Your first capture is ready", bundle: .module)
+                (skippedAutomaticUpload
+                    ? Text("Practice screenshot ready. Automatic upload was skipped.", bundle: .module)
+                    : Text("Your first capture is ready", bundle: .module))
                     .font(.headline).accessibilityAddTraits(.isHeader)
                     .fixedSize(horizontal: false, vertical: true)
             }

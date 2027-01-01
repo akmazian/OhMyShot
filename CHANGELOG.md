@@ -9,6 +9,152 @@ Each entry links its implementation commits or merged pull request and credits v
 
 ## [Unreleased]
 
+## [0.15.1] - 2027-01-01
+
+### Saved copies and window selection
+
+- **Find your saved copy.** In Capture History, Show in Finder selects the current export when available. Otherwise it shows the History file.
+- **See where a file was saved.** If History can’t remember a saved copy’s location, OhMyShot tells you which folder to open.
+- **Follow window corners.** On macOS 27, highlights and outlines match square or rounded windows when the system reports their shape.
+- **Start capture with fewer lookups.** OhMyShot now checks each app once per window list, even across displays.
+
+Thanks to [@akaready] for both improvements ([#187], [#188]).
+
+[Changes in this release][0.15.1 changes]
+
+## [0.15.0] - 2026-12-31
+
+### Live captions and recording controls
+
+- **Turn on Live Captions in Recording & Replay.** Transcribe recorded audio and translate it on your Mac.
+- **Move, resize and style captions.** Show them on screen, add them to the video or save an SRT file.
+- **Continue a recording from Quick Access.** Right-click a video to add a take. The original stays intact.
+- **Open the menu without stopping.** Option-click the timer. Right-click for recording controls.
+- **Zoom in while selecting a screenshot area.** Hold Z to magnify an edge. Adjust guide lines in Capture Setup.
+- **Press Space to select a window in Capture Area.** Hold Shift-Space to move a highlighted area with the pointer.
+- **Keep the crosshair in view.** macOS moves it when the magnifier sits beside the pointer.
+- **Hide desktop icons for consecutive screenshots.** OhMyShot can reuse the prepared wallpaper for the next shot.
+
+Thanks to [@akaready] for the capture tools ([#184], [#185], [#186]) and [@LISMSDXMT] for the recording ideas ([#181], [#182], [#183]).
+
+[Changes in this release][0.15.0 changes]
+
+## [0.14.1] - 2026-12-30
+
+### Custom cards and faster saving
+
+- **Arrange Quick Access buttons.** Open Settings › Quick Access › Customize Buttons… to place tools on a card preview, adjust their size and contrast, and choose what clicking the picture does.
+- **Bring back several cards.** Use Restore Recently Closed again to bring back the next older card. Each restore restarts the stack’s auto-close timers.
+- **Save and copy the same edit.** Under Capture Setup › Mark Up, you can set the Copy shortcut and Save to do both. OhMyShot saves a new copy if the previous file has changed, moved or uses a different format.
+- **Keep imported images at the right scale.** Copying, saving, dragging and sharing now use the edited image’s scale consistently. Adding a Finder tag alone no longer makes a saved card look unsaved.
+- **Start dragging right away.** When you hide desktop icons during capture, your selection now starts where you pressed, even if the icons were still disappearing.
+- **Read updates at a glance.** Expand the notes before downloading and follow progress in the same window. After updating, open What’s New › Version History to read older releases offline.
+
+Thanks to [@akaready] for the Quick Access, editor and capture improvements ([#175], [#176], [#177], [#178], [#179]) and [@fzlzjerry] for the image scale and recovery fixes ([#180]).
+
+[Changes in this release][0.14.1 changes]
+
+## [0.14.0] - 2026-12-29
+
+### Faster capture and safer sharing
+
+- **Start from the menu bar.** The default layout puts eight capture cards above two columns of tools. Click a command to run it. Use the button beside it to change its shortcut. Compact List is still available.
+- **Recover a failed copy.** If copying fails with History and Quick Access off, a quiet notice lets you choose Copy Again or Save As… when no other copy is available. OhMyShot keeps the image in memory and preserves newer clipboard contents. Copy Without History skips recovery.
+- **Check every redaction.** A suggestion stays visible until your masks cover the entire visible part of the detected area. Export Image creates a finished picture. Save Project keeps the editable marks.
+- **Choose what gets uploaded.** Practice screenshots and interrupted recordings skip automatic upload. If you change the destination while a capture is preparing, you can review it and choose Upload again.
+- **Stop at the right moment.** Recording and Instant Replay respect Stop, Save and microphone mute even when samples arrive late. Saving a replay on multiple displays uses the same cutoff for every clip.
+- **Keep your place.** Live Translate stays paused when you change its source. In Studio, splitting a clip inside a crossfade keeps the cut at the playhead.
+
+[Changes in this release][0.14.0 changes]
+
+## [0.13.4] - 2026-12-28
+
+### Easier settings and a smoother update
+
+- **Find the right setting.** The sidebar now groups 12 panes by task. Capture Setup covers how you select an area, and Screenshot Output covers what happens to the image.
+- **Go straight to a result.** Press Command-F and choose an individual setting or section. The window scrolls to it and highlights it. On long pages, use Jump to Section to reach Video Quality, Instant Replay or a shortcut group.
+- **Download with one click.** We fixed a race that could make Update Now do nothing or ask twice. Starting with this version, a quiet reminder shows the version and download size. Download Update starts the transfer in the same window. You can cancel while it downloads.
+- **Choose when to restart.** Once the update is ready, choose Install and Relaunch or Install on Quit. Active captures, recordings, live broadcasts and edits hold off an immediate restart. Finishing your work never triggers a restart on its own.
+
+**Upgrading from an earlier version?** If Update Now closes the reminder without starting the download, open the OhMyShot menu bar icon and select the available version again.
+
+[Changes in this release][0.13.4 changes]
+
+## [0.13.3] - 2026-12-28
+
+### Live Production and faster capture tools
+
+- **See what’s going out.** Preview and Program have separate scene markers. Recording, the virtual camera and a live broadcast each have their own indicator. Audio levels stay readable while you adjust the mix.
+- **Use less CPU while monitoring.** Unchanged pictures reuse their last render. Minimize the desk to pause monitor drawing while your recording, stream and virtual camera keep running.
+- **Switch scenes with confidence.** After a dissolve, starting an output waits for a clean Program frame. Position, crop and opacity update as you drag and save when you finish.
+- **Keep control from the menu bar.** Live Production shows the stream status, including during startup. A keyboard command to stop one broadcast can no longer carry over to the next.
+- **Work faster with large capture histories.** The menu checks for a screenshot more quickly. Annotate Latest Capture looks up the file in the background, and selecting captures in a filtered grid takes less work.
+
+[Live Production guide](https://github.com/MMFoundation/OhMyShot/blob/v0.13.3/Docs/recording-roadmap.md) · [Changes in this release][0.13.3 changes]
+
+## [0.13.2] - 2026-12-28
+
+### Live Production
+
+- **Stop and Mute now respect capture time.** Stopping a stream cancels pending reconnects immediately. Audio captured while muted stays muted even if it arrives late. You can cancel a pending start without stopping your recording.
+- **Recover from interruptions.** Video requests a fresh keyframe after reconnecting. A dropped picture no longer silences audio, and servers that keep receiving media without replying to pings stay connected.
+- **Check before going live.** Use **Test Encoder** with generated media, review Program and audio inputs, and confirm any missing sources. A saved stream key is replaced only after the server accepts the stream.
+- **Keep recording while you change servers.** Use **Edit Server…** between broadcasts. The menu bar keeps separate stop controls, and **Streaming Statistics** shows stalled video, audio loss and reconnects.
+- Improved color fidelity and playback for detailed 4K scenes. Recording and streaming now use separate buffers to keep Program responsive. For demanding 4K sessions, try hardware encoding.
+
+[Live Production guide](https://github.com/MMFoundation/OhMyShot/blob/v0.13.2/Docs/recording-roadmap.md) · [Changes in this release][0.13.2 changes]
+
+## [0.13.1] - 2026-12-28
+
+### Virtual camera and screenshots
+
+- **OhMyShot Camera is included in the signed release.** Open **Live Production… → Virtual Camera… → Install Camera…** and approve the extension in System Settings. Send a scene to Program, start the virtual camera and select **OhMyShot Camera** in your meeting app. Audio stays separate. [Setup and removal](https://github.com/MMFoundation/OhMyShot/blob/v0.13.1/Docs/virtual-camera.md)
+- Manual screenshots now keep the live desk and its camera dialog visible. The stream key and server dialogs remain excluded. Recording, Instant Replay and automated screenshots still omit the live desk.
+- Capture Window can find OhMyShot windows even with screen freezing off. Use a screenshot shortcut while the menu bar launcher is open to include it.
+
+[Changes in this release][0.13.1 changes]
+
+## [0.13.0] - 2026-12-28
+
+### Live Production preview
+
+- Open **Live Production…** from the menu bar to combine windows, displays, cameras and images. Prepare the next scene in **Preview**. Choose **Cut** or **Dissolve** to switch **Program** to that scene.
+- Mix microphone and computer audio separately with gain, balance, mute, a noise gate, compression and EQ.
+- Save output profiles and start or stop local recording and RTMP or RTMPS streaming independently. Going live requires confirmation. You can save the stream key in Keychain.
+
+Try a local recording before going live. The optional virtual camera requires a separately signed build. [Setup and testing notes](https://github.com/MMFoundation/OhMyShot/blob/v0.13.0/Docs/recording-roadmap.md) · [#158]
+
+### Capture, history and annotation
+
+- **Drag right away.** Capture Area now picks up a drag that began while the screen was freezing. ([#168])
+- **Snap to windows and panels.** Turn this on in *Settings › Capture › Selecting*. Scroll to change the target. Hold Shift, Option or Command to adjust the edges, or hold Space to move the selection. ([#169], [#170])
+- **Toss a Quick Access card** toward its screen edge to dismiss it. Drag inward or onto another display to take the file. Cards waiting for recording recovery stay available. ([#171])
+- **Keep captures indefinitely.** Choose *Forever* in *Settings › General › Keep captures*. The default remains one week. **Back up your history before downgrading.** Versions through 0.12.2 interpret Forever as one week and may delete older captures. ([#167])
+- **Close the editor with Escape** once you have cancelled any active edit. Turn on *Close after Copy or Save* to close the editor automatically after a successful operation. Cancelling, a failed operation or further edits keep the window open. ([#172], [#173])
+- **Arrows keep their tips.** The shaft now meets the head cleanly, even on short, thick arrows and long curved ones. ([#166])
+- **Studio exports keep a steadier frame rate** when you export a 30 fps recording at 60 fps. ([29145dc])
+
+Thanks to [@akaready] for the capture, history and annotation contributions and to [@bobbyhuang-dev] for improving release verification in [#164].
+
+The installer and automatic updates are for Macs with Apple silicon.
+
+[Changes in this release][0.13.0 changes]
+
+## [0.12.2] - 2026-12-27
+
+### Safer saves, recording recovery and sharing
+
+- **Annotate pinned images.** Fixed a crash that could occur when you chose *Annotate* on a pinned image. ([#162], [2e7a1cb])
+- **Finish saving before closing.** The editor waits for a save in progress. If you cancel the save or it fails, the editor stays open.
+- **Recover recordings at launch.** Recovering a draft no longer uploads it again or replaces your clipboard. If a Studio recording still has its camera video but lost its recording settings, OhMyShot can recover both tracks.
+- **Keep redactions in place.** Studio corrects masks at clip boundaries, during speed changes and on rotated or mirrored thumbnails. A freeze frame holds a single image even when you export at a lower frame rate.
+- **Upload the version you chose.** Replacing a recording during an upload no longer changes what gets sent. If your default destination can’t be read, automatic uploads pause until you choose a default in *Settings › Sharing*.
+- **Keep text edits when retrying.** A failed cloud retry preserves your edited tables. Recognized tables also keep less-than signs in expressions such as `x < 5`.
+
+The installer and automatic updates are for Macs with Apple silicon.
+
+[Changes in this release][0.12.2 changes]
+
 ## [0.12.1] - 2026-12-23
 
 ### Capture and audio fixes
@@ -771,7 +917,56 @@ This release’s downloads are for Apple silicon. An [experimental Intel source 
 - Outlined Text in the annotation editor has a black outline around white and colored text (white only around black and very dark text) and shows the outline while the text is typed. ([6647d69]; by [@fzlzjerry])
 - Windows opened from the menu bar icon come to the front instead of opening behind the active app. ([ec080f7]; by [@bobbyhuang-dev])
 
-[Unreleased]: https://github.com/MMFoundation/OhMyShot/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/MMFoundation/OhMyShot/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.15.1
+[0.15.1 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.15.0...v0.15.1
+[0.15.0]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.15.0
+[0.15.0 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.14.1...v0.15.0
+[0.14.1]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.14.1
+[0.14.1 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.14.0...v0.14.1
+[0.14.0]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.14.0
+[0.14.0 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.13.4...v0.14.0
+[0.13.4]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.13.4
+[0.13.4 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.13.3...v0.13.4
+[0.13.3]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.13.3
+[0.13.3 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.13.2...v0.13.3
+[0.13.2]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.13.2
+[0.13.2 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.13.1...v0.13.2
+[0.13.1]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.13.1
+[0.13.1 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.13.0...v0.13.1
+[0.13.0]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.13.0
+[0.13.0 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.12.2...v0.13.0
+[29145dc]: https://github.com/MMFoundation/OhMyShot/commit/29145dc5ad19bbdd944417e817612d386713ae38
+[0.12.2]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.12.2
+[0.12.2 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.12.1...v0.12.2
+[#158]: https://github.com/MMFoundation/OhMyShot/issues/158
+[#164]: https://github.com/MMFoundation/OhMyShot/pull/164
+[#166]: https://github.com/MMFoundation/OhMyShot/pull/166
+[#167]: https://github.com/MMFoundation/OhMyShot/pull/167
+[#168]: https://github.com/MMFoundation/OhMyShot/pull/168
+[#169]: https://github.com/MMFoundation/OhMyShot/pull/169
+[#170]: https://github.com/MMFoundation/OhMyShot/pull/170
+[#171]: https://github.com/MMFoundation/OhMyShot/pull/171
+[#172]: https://github.com/MMFoundation/OhMyShot/pull/172
+[#173]: https://github.com/MMFoundation/OhMyShot/pull/173
+[#175]: https://github.com/MMFoundation/OhMyShot/pull/175
+[#176]: https://github.com/MMFoundation/OhMyShot/pull/176
+[#177]: https://github.com/MMFoundation/OhMyShot/pull/177
+[#178]: https://github.com/MMFoundation/OhMyShot/pull/178
+[#179]: https://github.com/MMFoundation/OhMyShot/pull/179
+[#180]: https://github.com/MMFoundation/OhMyShot/pull/180
+[#181]: https://github.com/MMFoundation/OhMyShot/issues/181
+[#182]: https://github.com/MMFoundation/OhMyShot/issues/182
+[#183]: https://github.com/MMFoundation/OhMyShot/issues/183
+[#184]: https://github.com/MMFoundation/OhMyShot/pull/184
+[#185]: https://github.com/MMFoundation/OhMyShot/pull/185
+[#186]: https://github.com/MMFoundation/OhMyShot/pull/186
+[#187]: https://github.com/MMFoundation/OhMyShot/pull/187
+[#188]: https://github.com/MMFoundation/OhMyShot/pull/188
+[@LISMSDXMT]: https://github.com/LISMSDXMT
+[@akaready]: https://github.com/akaready
+[#162]: https://github.com/MMFoundation/OhMyShot/issues/162
+[2e7a1cb]: https://github.com/MMFoundation/OhMyShot/commit/2e7a1cb1876bcee9342870a0c68b6099117a4d29
 [0.12.1]: https://github.com/MMFoundation/OhMyShot/releases/tag/v0.12.1
 [0.12.1 changes]: https://github.com/MMFoundation/OhMyShot/compare/v0.12.0...v0.12.1
 [experimental Intel source build]: https://github.com/MMFoundation/OhMyShot/blob/v0.12.1/Docs/intel.md

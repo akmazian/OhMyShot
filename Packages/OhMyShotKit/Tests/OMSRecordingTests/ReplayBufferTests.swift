@@ -105,6 +105,15 @@ struct ReplayBufferTests {
             }
         }
         let now = CMTime(seconds: start.seconds + 20.0, preferredTimescale: 600)
+        let stats = ring.stats(at: now)
+        #expect(stats.microphoneStalled && !stats.systemAudioStalled)
+        let silent = try #require(makeFloat32NonInterleavedAudio(pts: now, frames: 4800, channels: 1, amplitude: 0))
+        ring.appendAudio(silent, to: .microphone)
+        #expect(!ring.stats(at: now).microphoneStalled)
+        let later = now + CMTime(seconds: 6, preferredTimescale: 600)
+        #expect(ring.stats(at: later).microphoneStalled && ring.stats(at: later).systemAudioStalled)
+        ring.isMicrophoneMuted = true
+        #expect(!ring.stats(at: later).microphoneStalled)
 
         let rawMov = FileManager.default.temporaryDirectory.appending(path: "replay-still-\(UUID().uuidString).mov")
         defer { try? FileManager.default.removeItem(at: rawMov) }
@@ -155,8 +164,6 @@ struct ReplayBufferTests {
         // Microphone was muted live, so only system audio was written.
         #expect(outcome.audioTracks == [.systemAudio])
     }
-
-    // MARK: - Synthetic Test Media Builders
 
     @MainActor @Test func quickSaveKeepsTheLastThirtySecondsAndLeavesTheFullBufferAvailable() async throws {
         let suite = "ReplayExport-\(UUID())"
@@ -216,25 +223,7 @@ struct ReplayBufferTests {
     }
 
     private func makeTestPixelBuffer(width: Int, height: Int, luma: UInt8) throws -> CVPixelBuffer {
-        var buffer: CVPixelBuffer?
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-        ]
-        let status = CVPixelBufferCreate(
-            nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &buffer
-        )
-        let pixelBuffer = try #require(status == kCVReturnSuccess ? buffer : nil)
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-        if let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) {
-            let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-            memset(yBase, Int32(luma), bytesPerRow * height)
-        }
-        if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1) {
-            let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
-            memset(uvBase, 128, bytesPerRow * (height / 2))
-        }
-        return pixelBuffer
+        try TestMedia.pixelBuffer(width: width, height: height, gray: luma)
     }
 
     private func makeFloat32NonInterleavedAudio(pts: CMTime, frames: Int, channels: Int, amplitude: Float) -> CMSampleBuffer? {

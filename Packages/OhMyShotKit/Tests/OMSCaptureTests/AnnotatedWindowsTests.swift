@@ -69,7 +69,7 @@ struct AnnotatedWindowsTests: OverlayControllerTestSupport {
     /// The pixel of `frame` at `point` (global points, y up).
     private func pixel(_ frame: CapturedFrame, at point: CGPoint) throws -> [UInt8] {
         let scale = frame.pixelsPerPoint
-        return try pixel(frame.image, Int((point.x - frame.frame.minX) * scale), Int((frame.frame.maxY - point.y) * scale))
+        return try sRGBPixel(frame.image, Int((point.x - frame.frame.minX) * scale), Int((frame.frame.maxY - point.y) * scale))
     }
 
     /// The session's window pixels: each window's picture, from `pictures` by its id.
@@ -99,24 +99,6 @@ struct AnnotatedWindowsTests: OverlayControllerTestSupport {
         let view = try #require(controller.overlayView(for: Self.displayA.id))
         view.show(try Self.solidFrame(on: Self.displayA, red: 0, green: 0, blue: 1), frozen: true)
         return view
-    }
-
-    private func click(_ view: OverlayView, on controller: OverlayController, at point: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
-        controller.overlayView(view, didMovePointerTo: point)
-        controller.overlayView(view, didPressAt: point)
-        controller.overlayView(view, didReleaseWith: modifiers)
-    }
-
-    private func pixel(_ image: CGImage, _ x: Int, _ y: Int) throws -> [UInt8] {
-        let sample = try #require(image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)))
-        let context = try #require(CGContext(
-            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        context.setBlendMode(.copy)
-        context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-        let bytes = try #require(context.data?.assumingMemoryBound(to: UInt8.self))
-        return Array(UnsafeBufferPointer(start: bytes, count: 4))
     }
 
     // MARK: Where the marks go
@@ -159,9 +141,9 @@ struct AnnotatedWindowsTests: OverlayControllerTestSupport {
         #expect(kept.pixels(of: union) == CGRect(x: 48, y: 32, width: union.width * 2, height: union.height * 2))
         // Between the windows, past both shadows, and at a window's rounded corner, nothing is drawn.
         let gap = kept.pixels(of: CGRect(x: frame.maxX + 100, y: frame.midY, width: 1, height: 1))
-        #expect(try pixel(kept.frame.image, Int(gap.minX), Int(gap.minY))[3] == 0)
-        #expect(try pixel(kept.frame.image, 48, 32)[3] == 0)
-        #expect(try pixel(kept.frame.image, 48 + 40, 32 + 40) == [0, 255, 0, 255])
+        #expect(try sRGBPixel(kept.frame.image, Int(gap.minX), Int(gap.minY))[3] == 0)
+        #expect(try sRGBPixel(kept.frame.image, 48, 32)[3] == 0)
+        #expect(try sRGBPixel(kept.frame.image, 48 + 40, 32 + 40) == [0, 255, 0, 255])
     }
 
     /// Only the windows' own pictures, of them where they were chosen, are kept: a point either way is where the window
@@ -281,15 +263,19 @@ struct AnnotatedWindowsTests: OverlayControllerTestSupport {
         let target = WindowTarget(id: 71, frame: frame, ownerName: "App", title: nil)
         controller.injectHoverWindows([target])
         controller.onAnnotate = { annotated.append($0) }
+        // Wait for the same startup frame as a real click. Calling view.show directly bypasses
+        // displayFrameArrived, so the startup watchdog can cancel a pending window snapshot.
+        var presented = false
+        controller.injectedFramePresented = { if $0 == Self.displayA.id { presented = true } }
         controller.begin(
             mode: .window, purpose: .annotate, options: .init(windowSelectionSnapshots: .init(shadow: true, showsCursor: false))
         ) { _ in }
         controller.annotatedWindowsDeadline = .seconds(60)
         let picture = try windowPicture(frame, padding: shadow, scale: 2)
         inject([target.id: picture], into: controller)
+        try await waitUntil(1000, interval: .milliseconds(5)) { presented || !controller.isActive }
+        try #require(presented)
         let view = try #require(controller.overlayView(for: Self.displayA.id))
-        view.show(try Self.solidFrame(on: Self.displayA, red: 0, green: 0, blue: 1), frozen: true)
-
         controller.overlayView(view, didSelectWindow: target, modifiers: [])
 
         let request = try await begun { annotated }

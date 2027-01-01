@@ -34,6 +34,8 @@ public final class StatusItemController {
         public let isEnabled: (() -> Bool)?
         /// Asked each time the menu opens, for an entry whose title follows what is going on.
         public let currentTitle: (() -> String)?
+        /// A second line of live information, separate from the command name used for keyboard focus.
+        public let currentDetail: (() -> String?)?
         /// Asked each time the menu opens, for an entry shown only while it applies.
         public let isHidden: (() -> Bool)?
         /// Asked each time the menu opens, for an entry with a checkmark while it is on.
@@ -41,9 +43,33 @@ public final class StatusItemController {
         /// Asked each time the launcher opens; when true, this entry surfaces in the top active-status
         /// section even if it also carries a global shortcut (e.g. Cancel Self-Timer, Stop Drawing on Screen).
         public let isActiveStatus: (() -> Bool)?
-        /// The entries of a submenu, asked for each time it opens, for a list that changes (the displays).
+        /// The entries of a dynamic submenu, requested each time it opens.
         public let children: (() -> [Entry])?
         public let perform: () -> Void
+        /// Stop can revoke a live output on this event, before a subsequent render tick.
+        private let immediate: Bool
+        /// A presented toggle must not silently change from Stop to Start, or vice versa,
+        /// before its click is delivered after dismissal.
+        var presentedActiveStatus: Bool?
+        /// Two consecutive captures can both offer the same Finish or Cancel title.
+        let activeRequestID: (() -> UUID?)?
+        var presentedRequestID: UUID?
+
+        var representsCurrentAction: Bool {
+            guard activeRequestID?() == presentedRequestID else { return false }
+            guard let presentedActiveStatus else { return true }
+            return isActiveStatus?() == presentedActiveStatus
+        }
+
+        func invokeFromMenu() {
+            // Availability can change during menu tracking or while the popover is being dismissed.
+            func invokeIfAvailable() {
+                guard representsCurrentAction, isHidden?() != true, isEnabled?() != false else { return }
+                perform()
+            }
+            if immediate { invokeIfAvailable() }
+            else { Task { @MainActor in invokeIfAvailable() } }
+        }
 
         public init(
             id: String? = nil,
@@ -55,9 +81,12 @@ public final class StatusItemController {
             shortcutName: KeyboardShortcuts.Name? = nil,
             isEnabled: (() -> Bool)? = nil,
             currentTitle: (() -> String)? = nil,
+            currentDetail: (() -> String?)? = nil,
             isHidden: (() -> Bool)? = nil,
             isChecked: (() -> Bool)? = nil,
             isActiveStatus: (() -> Bool)? = nil,
+            activeRequestID: (() -> UUID?)? = nil,
+            immediate: Bool = false,
             perform: @escaping () -> Void
         ) {
             kind = .item
@@ -70,10 +99,13 @@ public final class StatusItemController {
             self.shortcutName = shortcutName ?? shortcut?.name
             self.isEnabled = isEnabled
             self.currentTitle = currentTitle
+            self.currentDetail = currentDetail
             self.isHidden = isHidden
             self.isChecked = isChecked
             self.isActiveStatus = isActiveStatus
+            self.activeRequestID = activeRequestID
             children = nil
+            self.immediate = immediate
             self.perform = perform
         }
 
@@ -89,10 +121,13 @@ public final class StatusItemController {
             shortcutName = nil
             isEnabled = nil
             currentTitle = nil
+            currentDetail = nil
             self.isHidden = isHidden
             isChecked = nil
             isActiveStatus = nil
+            activeRequestID = nil
             self.children = children
+            immediate = false
             perform = {}
         }
 
@@ -107,10 +142,13 @@ public final class StatusItemController {
             shortcutName = nil
             isEnabled = nil
             currentTitle = nil
+            currentDetail = nil
             isHidden = nil
             isChecked = nil
             isActiveStatus = nil
+            activeRequestID = nil
             children = nil
+            immediate = false
             perform = {}
         }
 
@@ -119,9 +157,9 @@ public final class StatusItemController {
             id ?? shortcut?.rawValue ?? title
         }
 
-        /// Whether this entry can be hidden/reordered in Customize Menu Bar… (excludes Debug, Quit, and active status items).
+        /// Whether the launcher can hide this entry directly. A promoted row only controls the running action.
         var isCustomizableInMenuBar: Bool {
-            id != nil || shortcut != nil
+            (id != nil || shortcut != nil) && isActiveStatus?() != true
         }
 
         public static var separator: Entry {
@@ -139,6 +177,7 @@ public final class StatusItemController {
         public var togglePause: (() -> Void)?
         public var toggleMicrophone: (() -> Void)?
         public var microphoneMuted: Bool
+        public var audioStatus: String?
         public var drawOnScreen: (() -> Void)?
         public var isDrawing: Bool
         /// Fills what is recorded with the camera, or brings its bubble back; nil while no camera shows.
@@ -151,6 +190,7 @@ public final class StatusItemController {
             togglePause: (() -> Void)? = nil,
             toggleMicrophone: (() -> Void)? = nil,
             microphoneMuted: Bool = false,
+            audioStatus: String? = nil,
             drawOnScreen: (() -> Void)? = nil,
             isDrawing: Bool = false,
             toggleCameraFill: (() -> Void)? = nil,
@@ -161,6 +201,7 @@ public final class StatusItemController {
             self.togglePause = togglePause
             self.toggleMicrophone = toggleMicrophone
             self.microphoneMuted = microphoneMuted
+            self.audioStatus = audioStatus
             self.drawOnScreen = drawOnScreen
             self.isDrawing = isDrawing
             self.toggleCameraFill = toggleCameraFill
@@ -194,21 +235,26 @@ public final class StatusItemController {
     private var wantsVisible = false
     /// Actions while recording; nil when idle.
     private var recordingActions: RecordingActions?
+    public var recordingTimerOpensMenu: () -> Bool = { false }
     private var recordingPaused = false
+    private var recordingElapsed = ""
+    private var exportProgress: Progress?
+    /// The stream has an independent lifetime, including while the ordinary recorder owns both clicks.
+    public var streamControl: Entry?
+    private var streamStatus: String?
     /// Whether Instant Replay is actively buffering at least one display.
     private var replayActive = false
     /// Compact duration label shown in VoiceOver accessibility descriptions while Instant Replay is active (e.g. "30s", "2m").
     private var replayDurationLabel: String?
-    /// While recording or making a GIF, the item shows that in place of the icon and its menu.
+    /// Keep the timer visible while recording or making a GIF, even if the user normally hides the icon.
     private var showsActivity = false
     /// The symbol a progress shows, so a change of what is being made changes it.
     private var shownSymbol: String?
     private let captureEntries: [Entry]
-    /// The status menu's Tools submenu; the launcher lists them.
     private let toolEntries: [Entry]
     /// Pictures already on disk or on the clipboard, and the pins.
     private let imageEntries: [Entry]
-    /// The pin commands that take a shortcut, tiles in the launcher; the status menu has them in `imageEntries`' menus.
+    /// The pin commands that take a shortcut, rows in Tools; the status menu has them in `imageEntries`' menus.
     private let pinEntries: [Entry]
     private let historyEntries: [Entry]
     /// The app's own entries above Settings…, such as Check for Updates….
@@ -241,8 +287,11 @@ public final class StatusItemController {
     public func launcherTileChoices() -> LauncherTileChoices {
         let model = makeLauncherModel()
         func choices(_ entries: [Entry]) -> [LauncherTileChoice] {
-            entries.map { entry in
-                LauncherTileChoice(id: entry.customizationID, title: entry.title, systemImage: entry.systemImage)
+            entries.compactMap { entry in
+                // Keep every shortcut and any previously ranked row, even while its service is unavailable.
+                guard entry.shortcut != nil || entry.isHidden?() != true
+                    || model.tileLayout.order.contains(entry.customizationID) else { return nil }
+                return LauncherTileChoice(id: entry.customizationID, title: entry.title, systemImage: entry.systemImage)
             }
         }
         return LauncherTileChoices(
@@ -260,10 +309,11 @@ public final class StatusItemController {
         return CGWindowID(number)
     }
 
-    /// Whether a shortcut starts an area capture that can preserve an already-open launcher.
+    /// A screenshot shortcut can photograph the open launcher. A click on one of its commands still dismisses it.
     public static func shouldKeepLauncherOpen(for shortcut: CaptureShortcut) -> Bool {
         switch shortcut {
-        case .captureArea, .captureAreaAndCopy, .captureAreaAndSave, .captureAreaAndAnnotate, .captureAreaAndUpload, .pinArea:
+        case .captureArea, .captureAreaAndCopy, .captureAreaAndSave, .captureAreaAndAnnotate, .captureAreaAndUpload, .pinArea,
+             .allInOne, .annotateArea, .captureFullscreen, .captureFullscreenAndUpload, .captureWindow:
             true
         default:
             false
@@ -298,8 +348,13 @@ public final class StatusItemController {
 
     public func setVisible(_ visible: Bool) {
         wantsVisible = visible
-        // While recording the item stays: it is how the recording is stopped. Settings applies afterwards.
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        // Keep a stop route even when Settings normally hides the icon.
         guard !showsActivity else { return }
+        let visible = wantsVisible || streamStatus != nil
         if visible, statusItem == nil {
             statusItem = makeItem()
         } else if !visible, let item = statusItem {
@@ -323,34 +378,57 @@ public final class StatusItemController {
     /// For scripted captures: the launcher's own view in a plain window behind the desktop picture, never in front of
     /// anyone. The popover's material is the system's and is not drawn here; its layout and states are. `keys` are
     /// key codes pressed first, as the open launcher takes them (125 is Down, 124 Right), to show where they lead.
-    public func launcherWindowForDebugging(dark: Bool, keys: [UInt16] = []) -> NSWindow {
+    public func launcherWindowForDebugging(
+        dark: Bool, keys: [UInt16] = [], readHotKeys: @escaping () -> [String: Any]? = SystemScreenshotKeys.readHotKeys
+    ) -> NSWindow {
         debugLauncherWindow?.close()
         let model = makeLauncherModel()
-        launcherHighlight.cell = nil
-        launcherHighlight.fromKeys = false
+        launcherHighlight.clear()
         launcherModel = model
-        for key in keys { _ = handleLauncherKey(code: key, modifiers: []) }
+        // A scripted picture may move focus, but must never run a real command.
+        for key in keys where (123 ... 126).contains(key) || key == 48 {
+            _ = handleLauncherKey(code: key, modifiers: [])
+        }
         launcherModel = nil
-        let view = CaptureLauncherView(model: model, highlight: launcherHighlight, perform: { _ in }, showMenu: { _, _ in })
+        let shortcuts = LauncherShortcutSession()
+        shortcuts.readHotKeys = readHotKeys
+        shortcuts.customShortcuts = customShortcuts
+        let view = CaptureLauncherView(
+            model: model, highlight: launcherHighlight, shortcutSession: shortcuts, perform: { _ in }, showMenu: { _, _ in }
+        )
             .background(Color(nsColor: .windowBackgroundColor))
         let host = NSHostingController(rootView: view)
-        host.sizingOptions = [.preferredContentSize]
-        let window = NSWindow(contentViewController: host)
-        window.styleMask = [.borderless]
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) - 1)
-        window.center()
-        window.orderFront(nil)
+        let window = LauncherPreviewWindow.make(host, dark: dark)
         debugLauncherWindow = window
         return window
     }
 
-    public func closeLauncherWindowForDebugging() {
-        debugLauncherWindow?.close()
+    public func closeLauncherWindowForDebugging(_ expected: NSWindow? = nil) {
+        guard let current = debugLauncherWindow, expected == nil || current === expected else { return }
         debugLauncherWindow = nil
+        current.close()
     }
     #endif
+
+    /// Supplied by the application so its launcher, recording menu and live desk share one status.
+    public func setStreamStatus(_ status: String?) {
+        guard streamStatus != status else { return }
+        streamStatus = status
+        if let recordingActions {
+            showRecording(elapsed: recordingElapsed, paused: recordingPaused, actions: recordingActions)
+        } else if let exportProgress {
+            showProgress(exportProgress)
+        } else {
+            updateVisibility()
+            if let statusItem { applyIdleAppearance(to: statusItem) }
+        }
+        refreshOpenLauncher(preservingKeyboardSelection: true)
+    }
+
+    private func includingStream(_ description: String) -> String {
+        guard let streamStatus else { return description }
+        return "\(streamStatus) · \(description)"
+    }
 
     public func setUpdateVersion(_ version: String?) {
         updateVersion = version
@@ -376,19 +454,25 @@ public final class StatusItemController {
         } else {
             appName
         }
-        item.length = updateVersion == nil ? NSStatusItem.squareLength : NSStatusItem.variableLength
+        let title = streamStatus ?? (updateVersion == nil ? "" : " ↑")
+        item.length = title.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
         guard let button = item.button else { return }
         button.image = Self.statusIcon(replayActive: replayActive, accessibilityDescription: description)
-        button.title = updateVersion == nil ? "" : " ↑"
-        button.imagePosition = updateVersion == nil ? .imageOnly : .imageLeading
+        button.title = title
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         // Never set `toolTip` on the menu bar button: OhMyShot is an accessory app that is usually inactive,
         // so AppKit's NSToolTipManager frequently misses mouseExited on NSStatusBarWindow when the pointer
         // leaves quickly or opens the launcher/menu, leaving a native tooltip stuck on screen.
         button.toolTip = nil
-        button.setAccessibilityLabel(description)
-        button.setAccessibilityHelp(updateVersion.map {
-            String(localized: "Update to Version \($0)…", bundle: .module)
-        })
+        button.setAccessibilityLabel(includingStream(description))
+        if streamStatus != nil {
+            let available = streamControl?.isHidden?() != true
+            button.setAccessibilityHelp(available ? streamControl?.currentTitle?() ?? streamControl?.title : nil)
+        } else {
+            button.setAccessibilityHelp(updateVersion.map {
+                String(localized: "Update to Version \($0)…", bundle: .module)
+            })
+        }
     }
 
     private static func statusIcon(replayActive: Bool, accessibilityDescription: String) -> NSImage? {
@@ -437,12 +521,14 @@ public final class StatusItemController {
         showRecording(elapsed: elapsed, paused: paused, actions: RecordingActions(stop: stop))
     }
 
-    /// While recording: shows elapsed time and paused state, with a compact control menu on right-click or
-    /// when clicked while paused.
+    /// Show elapsed time and paused state. Right-click always opens controls, including the application menu.
     public func showRecording(elapsed: String, paused: Bool, actions: RecordingActions) {
-        dismissLauncher()
+        // The elapsed timer ticks every second. Only entering recording mode closes an existing launcher.
+        if recordingActions == nil { dismissLauncher() }
         recordingActions = actions
+        recordingElapsed = elapsed
         recordingPaused = paused
+        exportProgress = nil
         showsActivity = true
         let item = statusItem ?? makeItem()
         statusItem = item
@@ -450,7 +536,8 @@ public final class StatusItemController {
         item.length = NSStatusItem.variableLength
         guard let button = item.button else { return }
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        let symbol = paused ? "pause.circle" : "stop.circle"
+        let opensMenu = recordingTimerOpensMenu()
+        let symbol = paused ? "pause.circle" : (opensMenu ? "record.circle" : "stop.circle")
         if button.action != #selector(StatusItemMenuTarget.stopClicked(_:)) || shownSymbol != symbol {
             shownSymbol = symbol
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -461,95 +548,111 @@ public final class StatusItemController {
             menuTarget.stop = { [weak self] in self?.handleRecordingClick() }
         }
         let title = paused ? String(localized: "Paused \(elapsed)", bundle: .module) : elapsed
+        setActivityTitle(includingStream(title), on: button)
+        if opensMenu {
+            button.setAccessibilityHelp(String(localized: "Click for the OhMyShot menu or right-click for recording controls", bundle: .module))
+            let label = paused
+                ? String(localized: "OhMyShot menu, recording paused at \(elapsed)", bundle: .module)
+                : String(localized: "OhMyShot menu, recording \(elapsed)", bundle: .module)
+            button.setAccessibilityLabel(includingStream(label))
+            return
+        }
+        button.setAccessibilityHelp(paused
+            ? String(localized: "Recording paused — click for options", bundle: .module)
+            : String(localized: "Click to stop recording, or right-click for options", bundle: .module))
+        button.setAccessibilityLabel(includingStream(paused
+            ? String(localized: "Recording controls, paused at \(elapsed)", bundle: .module)
+            : String(localized: "Stop Recording, \(elapsed)", bundle: .module)))
+    }
+
+    private func setActivityTitle(_ title: String, on button: NSStatusBarButton) {
         if button.title != title {
             button.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
             ])
         }
         if button.toolTip != nil { button.toolTip = nil }
-        button.setAccessibilityHelp(paused
-            ? String(localized: "Recording paused — click for options", bundle: .module)
-            : String(localized: "Click to stop recording, or right-click for options", bundle: .module))
-        button.setAccessibilityLabel(paused
-            ? String(localized: "Recording controls, paused at \(elapsed)", bundle: .module)
-            : String(localized: "Stop Recording, \(elapsed)", bundle: .module))
+    }
+
+    enum RecordingClick { case controls, launcher, stop }
+
+    func recordingClick(right: Bool, modifiers: NSEvent.ModifierFlags) -> RecordingClick {
+        if right || modifiers.contains(.control) { return .controls }
+        if modifiers.contains(.option) || recordingTimerOpensMenu() { return .launcher }
+        return recordingPaused ? .controls : .stop
     }
 
     private func handleRecordingClick() {
-        guard let actions = recordingActions else { return }
-        let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
-        if (isRightClick || recordingPaused), let button = statusItem?.button {
+        guard let actions = recordingActions, let button = statusItem?.button else { return }
+        let event = NSApp.currentEvent
+        switch recordingClick(right: event?.type == .rightMouseUp, modifiers: event?.modifierFlags ?? []) {
+        case .controls:
+            dismissLauncher()
             let menu = makeRecordingMenu(actions: actions, paused: recordingPaused)
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
-        } else {
-            actions.stop()
+        case .launcher:
+            toggleLauncher(native: menuBarStyle() == .nativeMenu)
+        case .stop:
+            if launcher.isShown { dismissLauncher() } else { actions.stop() }
         }
     }
 
     func makeRecordingMenu(actions: RecordingActions, paused: Bool) -> NSMenu {
         let menu = NSMenu()
-        var hasTopItems = false
-        if let togglePause = actions.togglePause {
-            let item = menuTarget.item(for: Entry(
-                title: paused ? String(localized: "Resume", bundle: .module) : String(localized: "Pause", bundle: .module),
-                perform: togglePause
-            ))
-            item.image = NSImage(systemSymbolName: paused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
+        func add(_ title: String, symbol: String, action: @escaping () -> Void) {
+            let item = menuTarget.item(for: Entry(title: title, perform: action))
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             menu.addItem(item)
-            hasTopItems = true
+        }
+
+        // Keep the desk and broadcast controls one click away even when both outputs are running.
+        if let studio = captureEntries.first(where: { $0.id == "liveProduction" }),
+           studio.isActiveStatus?() == true, studio.isHidden?() != true {
+            menu.addItem(activeItem(for: studio))
+        }
+        if let streamControl, streamControl.isHidden?() != true {
+            menu.addItem(activeItem(for: streamControl))
+        }
+        if let status = actions.audioStatus, !status.isEmpty {
+            if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: status))
+        } else if menu.numberOfItems > 0, actions.togglePause != nil || actions.toggleMicrophone != nil ||
+            actions.drawOnScreen != nil || actions.toggleCameraFill != nil {
+            menu.addItem(.separator())
+        }
+        if let togglePause = actions.togglePause {
+            add(paused ? String(localized: "Resume", bundle: .module) : String(localized: "Pause", bundle: .module),
+                symbol: paused ? "play.fill" : "pause.fill", action: togglePause)
         }
         if let toggleMicrophone = actions.toggleMicrophone {
-            let item = menuTarget.item(for: Entry(
-                title: actions.microphoneMuted
-                    ? String(localized: "Unmute Microphone", bundle: .module)
-                    : String(localized: "Mute Microphone", bundle: .module),
-                perform: toggleMicrophone
-            ))
-            item.image = NSImage(
-                systemSymbolName: actions.microphoneMuted ? "mic.fill" : "mic.slash.fill",
-                accessibilityDescription: nil
-            )
-            menu.addItem(item)
-            hasTopItems = true
+            add(actions.microphoneMuted
+                ? String(localized: "Unmute Microphone", bundle: .module)
+                : String(localized: "Mute Microphone", bundle: .module),
+                symbol: actions.microphoneMuted ? "mic.fill" : "mic.slash.fill", action: toggleMicrophone)
         }
         if let drawOnScreen = actions.drawOnScreen {
-            let item = menuTarget.item(for: Entry(
-                title: actions.isDrawing
-                    ? String(localized: "Stop Drawing on Screen", bundle: .module)
-                    : String(localized: "Draw on Screen", bundle: .module),
-                perform: drawOnScreen
-            ))
-            item.image = NSImage(systemSymbolName: "hand.draw", accessibilityDescription: nil)
-            menu.addItem(item)
-            hasTopItems = true
+            add(actions.isDrawing
+                ? String(localized: "Stop Drawing on Screen", bundle: .module)
+                : String(localized: "Draw on Screen", bundle: .module),
+                symbol: "hand.draw", action: drawOnScreen)
         }
         // The camera filling what is recorded covers the apps under it: its way back is here as well as a double-click.
         if let toggleCameraFill = actions.toggleCameraFill {
-            let item = menuTarget.item(for: Entry(
-                title: actions.cameraFills
-                    ? String(localized: "Show Camera in a Bubble", bundle: .module)
-                    : String(localized: "Fill the Recording with the Camera", bundle: .module),
-                perform: toggleCameraFill
-            ))
-            item.image = NSImage(systemSymbolName: "web.camera", accessibilityDescription: nil)
-            menu.addItem(item)
-            hasTopItems = true
+            add(actions.cameraFills
+                ? String(localized: "Show Camera in a Bubble", bundle: .module)
+                : String(localized: "Fill the Recording with the Camera", bundle: .module),
+                symbol: "web.camera", action: toggleCameraFill)
         }
-        if hasTopItems { menu.addItem(.separator()) }
-        let stopItem = menuTarget.item(for: Entry(
-            title: String(localized: "Stop Recording", bundle: .module),
-            perform: actions.stop
-        ))
-        stopItem.image = NSImage(systemSymbolName: "stop.circle", accessibilityDescription: nil)
-        menu.addItem(stopItem)
+        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
+        let application = NSMenuItem(title: appName, action: nil, keyEquivalent: "")
+        application.image = NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: nil)
+        application.submenu = makeMenu()
+        menu.addItem(application)
+        menu.addItem(.separator())
+        add(String(localized: "Stop Recording", bundle: .module), symbol: "stop.circle", action: actions.stop)
         if let delete = actions.delete {
             menu.addItem(.separator())
-            let deleteItem = menuTarget.item(for: Entry(
-                title: String(localized: "Delete Recording", bundle: .module),
-                perform: delete
-            ))
-            deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
-            menu.addItem(deleteItem)
+            add(String(localized: "Delete Recording", bundle: .module), symbol: "trash", action: delete)
         }
         return menu
     }
@@ -587,6 +690,8 @@ public final class StatusItemController {
     /// the menu still there; the card comes when it is done. Shown even when Settings hides the icon, as while
     /// recording, since it says the recording isn't kept yet.
     public func showProgress(_ progress: Progress) {
+        if recordingActions != nil { dismissLauncher() }
+        exportProgress = progress
         recordingActions = nil
         recordingPaused = false
         menuTarget.stop = nil
@@ -603,29 +708,24 @@ public final class StatusItemController {
             button.imagePosition = .imageLeading
         }
         let percent = Int((min(max(progress.fraction, 0), 1) * 100).rounded(.down))
-        let title = "\(percent)%"
-        if button.title != title {
-            button.attributedTitle = NSAttributedString(string: title, attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
-            ])
-        }
-        let label = progress.accessibilityLabel(percent: percent)
-        if button.toolTip != nil { button.toolTip = nil }
+        setActivityTitle(includingStream("\(percent)%"), on: button)
         button.setAccessibilityHelp(nil)
-        button.setAccessibilityLabel(label)
+        button.setAccessibilityLabel(includingStream(progress.accessibilityLabel(percent: percent)))
     }
 
     /// The recording ended, or its GIF is made: the icon and its menu come back, or the item goes if
     /// Settings hides it.
     public func endRecording() {
         guard showsActivity else { return }
+        if recordingActions != nil { dismissLauncher() }
         showsActivity = false
         shownSymbol = nil
+        exportProgress = nil
         recordingActions = nil
         recordingPaused = false
         menuTarget.stop = nil
         guard let item = statusItem else { return }
-        guard wantsVisible else {
+        guard wantsVisible || streamStatus != nil else {
             dismissLauncher()
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
@@ -660,15 +760,18 @@ public final class StatusItemController {
         menuTarget.launcher = { [weak self] in
             guard let self else { return }
             let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
-            if (isRightClick || menuBarStyle() == .nativeMenu), let button = statusItem?.button {
-                dismissLauncher()
-                let menu = makeMenu()
-                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
-            } else if launcher.isShown {
-                dismissLauncher()
-            } else {
-                showLauncher()
-            }
+            toggleLauncher(native: isRightClick || menuBarStyle() == .nativeMenu)
+        }
+    }
+
+    private func toggleLauncher(native: Bool) {
+        if native, let button = statusItem?.button {
+            dismissLauncher()
+            makeMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.minY), in: button)
+        } else if launcher.isShown {
+            dismissLauncher()
+        } else {
+            showLauncher()
         }
     }
 
@@ -706,6 +809,10 @@ public final class StatusItemController {
 
     /// Rebuilds the visible launcher popover in place when the user switches style or hides an item.
     public func refreshOpenLauncher() {
+        refreshOpenLauncher(preservingKeyboardSelection: false)
+    }
+
+    private func refreshOpenLauncher(preservingKeyboardSelection: Bool) {
         guard launcher.isShown else { return }
         if menuBarStyle() == .nativeMenu {
             dismissLauncher()
@@ -713,8 +820,9 @@ public final class StatusItemController {
         }
         let model = makeLauncherModel()
         launcherModel = model
-        launcherHighlight.cell = nil
-        launcherHighlight.fromKeys = false
+        // A stream transitioning between connecting, live and recovering can insert or remove a row.
+        // The keyboard tracks command identity across such changes and consumes a stale Return safely.
+        if !preservingKeyboardSelection || !launcherHighlight.fromKeys { launcherHighlight.clear() }
         guard let host = launcher.contentViewController as? NSHostingController<CaptureLauncherView> else { return }
         let maxHeight = host.rootView.maxHeight
         host.rootView = makeLauncherView(for: model, maxHeight: maxHeight)
@@ -725,15 +833,17 @@ public final class StatusItemController {
             model: model,
             highlight: launcherHighlight,
             shortcutSession: launcherShortcutSession,
-            perform: { [weak self] entry in
-                self?.dismissLauncher()
-                Task { @MainActor in entry.perform() }
-            },
+            perform: { [weak self] entry in self?.performLauncherAction(entry) },
             showMenu: { [weak self] entry, anchor in
                 self?.showLauncherMenu(entry, below: anchor)
             },
             maxHeight: maxHeight
         )
+    }
+
+    private func performLauncherAction(_ entry: Entry) {
+        dismissLauncher()
+        entry.invokeFromMenu()
     }
 
     private func showLauncher() {
@@ -748,8 +858,7 @@ public final class StatusItemController {
             button?.highlight(false)
             self?.launcherClosed()
         }
-        launcherHighlight.cell = nil
-        launcherHighlight.fromKeys = false
+        launcherHighlight.clear()
         var maxHeight: CGFloat = .infinity
         if let window = button.window, let screen = window.screen {
             maxHeight = window.frame.minY - screen.visibleFrame.minY - 24
@@ -806,8 +915,7 @@ public final class StatusItemController {
         guard !launcherShortcutSession.isRecording else { return false }
         guard let model = launcherModel else { return false }
         if code == 48, modifiers.intersection([.command, .control, .option]).isEmpty {
-            launcherHighlight.cell = nil
-            launcherHighlight.fromKeys = false
+            launcherHighlight.clear()
             return false
         }
         guard modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
@@ -818,19 +926,11 @@ public final class StatusItemController {
         case 123: direction = .left
         case 124: direction = .right
         case 36, 76, 49:
-            guard launcherHighlight.fromKeys, launcherHighlight.cell != nil else { return false }
-            launcherHighlight.presses += 1
-            return true
+            return launcherHighlight.press(in: model.rows, perform: performLauncherAction)
         default:
             return false
         }
-        let rows = model.rows
-        launcherHighlight.cell = CaptureLauncherModel.move(from: launcherHighlight.cell, direction,
-                                                           rows: rows.map { ($0.entries.count, $0.columns) }) { cell in
-            rows[cell.row].entries[cell.column].isEnabled?() != false
-        }
-        launcherHighlight.fromKeys = launcherHighlight.cell != nil
-        launcherHighlight.keysPointer = NSEvent.mouseLocation
+        launcherHighlight.move(direction, in: model.rows, pointer: NSEvent.mouseLocation)
         return true
     }
 
@@ -854,9 +954,14 @@ public final class StatusItemController {
 
     func makeMenu() -> NSMenu {
         let menu = NSMenu()
-        let model = makeLauncherModel()
-        addActiveEntries(model.activeEntries, to: menu)
-        addCustomizedSections(from: model, to: menu)
+        let layout = makeLauncherModel().makeLayout(includingFooter: false)
+        addActiveEntries(layout.active, to: menu)
+        for section in layout.slices {
+            for entry in section.entries {
+                menu.addItem(menuTarget.item(for: entry))
+            }
+            menu.addItem(.separator())
+        }
         if let onCustomizeMenuBar {
             menu.addItem(menuTarget.item(for: Entry(
                 title: String(localized: "Customize Menu Bar…", bundle: .module),
@@ -881,30 +986,17 @@ public final class StatusItemController {
     private func addActiveEntries(_ entries: [Entry], to menu: NSMenu) {
         guard !entries.isEmpty else { return }
         for entry in entries {
-            let item = menuTarget.item(for: entry)
-            if let symbol = entry.currentSystemImage?() ?? entry.systemImage {
-                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            }
-            menu.addItem(item)
+            menu.addItem(activeItem(for: entry))
         }
         menu.addItem(.separator())
     }
 
-    private func addCustomizedSections(from model: CaptureLauncherModel, to menu: NSMenu) {
-        for section in model.orderedSections {
-            let items: [Entry] = switch section {
-            case .capture: model.captureTiles
-            case .tools: model.toolTiles
-            case .more: model.moreRows
-            case .imagesAndPins: model.imageRows
-            case .app: model.customizableAppRows
-            }
-            guard !items.isEmpty else { continue }
-            for entry in items {
-                menu.addItem(menuTarget.item(for: entry))
-            }
-            menu.addItem(.separator())
+    private func activeItem(for entry: Entry) -> NSMenuItem {
+        let item = menuTarget.item(for: entry)
+        if let symbol = entry.currentSystemImage?() ?? entry.systemImage {
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         }
+        return item
     }
 
     private func addDebugEntries(to menu: NSMenu) {

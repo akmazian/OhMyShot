@@ -73,10 +73,12 @@ struct OverlayTransientCaptureTests {
     }
     #endif
 
-    @Test func ownWindowExceptionIsLimitedToAreaScreenshots() {
+    @Test func ownWindowExceptionIsLimitedToStillCaptures() {
         let requested: CGWindowID = 42
         #expect(OverlayController.scopedOwnWindowID(mode: .area, purpose: .screenshot, requested: requested) == requested)
-        #expect(OverlayController.scopedOwnWindowID(mode: .window, purpose: .screenshot, requested: requested) == nil)
+        #expect(OverlayController.scopedOwnWindowID(mode: .window, purpose: .screenshot, requested: requested) == requested)
+        #expect(OverlayController.scopedOwnWindowID(mode: .windowPicker, purpose: .screenshot, requested: requested) == requested)
+        #expect(OverlayController.scopedOwnWindowID(mode: .area, purpose: .annotate, requested: requested) == requested)
         #expect(OverlayController.scopedOwnWindowID(mode: .area, purpose: .record, requested: requested) == nil)
         #expect(OverlayController.scopedOwnWindowID(mode: .area, purpose: .text, requested: requested) == nil)
     }
@@ -86,6 +88,32 @@ struct OverlayTransientCaptureTests {
         #expect(!OverlayPanel.dispatches(.keyDown, keyCode: 0, whileComparisonPending: true))
         #expect(!OverlayPanel.dispatches(.leftMouseDown, keyCode: 0, whileComparisonPending: true))
         #expect(OverlayPanel.dispatches(.leftMouseDown, keyCode: 0, whileComparisonPending: false))
+    }
+
+    @Test func aBusyPointerCannotBuildAPlaybackQueueAtStartup() throws {
+        let panel = OverlayPanel(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        panel.configureInput(acceptingInput: false, suppressingInputUntilComparison: true)
+        func send(_ type: NSEvent.EventType, _ x: Int, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try #require(NSEvent.mouseEvent(
+                with: type, location: CGPoint(x: x, y: 10), modifierFlags: modifiers, timestamp: Double(x) / 1000,
+                windowNumber: panel.windowNumber, context: nil, eventNumber: x, clickCount: 1, pressure: 1
+            ))
+            panel.sendEvent(event)
+        }
+        for x in 0..<1000 { try send(.mouseMoved, x) }
+        try send(.leftMouseDown, 1000)
+        try send(.leftMouseDragged, 1200)
+        try send(.leftMouseDragged, 1001)
+        try send(.leftMouseUp, 1001)
+        try send(.mouseMoved, 1002, modifiers: .shift)
+        try send(.mouseMoved, 1003)
+        try send(.mouseMoved, 1004)
+        var queued: [NSEvent] = []
+        panel.configureInput(acceptingInput: true, suppressingInputUntilComparison: false) { event, _ in
+            queued.append(event)
+        }
+        try #require(queued.count == 7)
+        #expect(queued.reversed().map(\.locationInWindow.x) == [999, 1000, 1200, 1001, 1001, 1002, 1004])
     }
 
     @Test func transientPrecaptureBuffersAndReleasesSyntheticMouseEventsInOrderAndResetsForReuse() throws {

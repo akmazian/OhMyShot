@@ -18,43 +18,8 @@ struct ToolsInHandTests {
         return preferences
     }
 
-    private func picture(width: Int = 400, height: Int = 200) throws -> CGImage {
-        let context = try #require(CGContext(
-            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ))
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        return try #require(context.makeImage())
-    }
-
     private func session(tool: AnnotationTool? = .select, defaults: UserDefaults? = nil, _ preferences: EditorToolPreferences) throws -> AnnotationSession {
-        AnnotationSession(image: try picture(), scale: 1, tool: tool, defaults: defaults ?? scratch.make(), toolPreferences: preferences)
-    }
-
-    /// The session's canvas, 400 × 200 pt at 1×, in a window of its own.
-    private func canvas(for session: AnnotationSession) throws -> (AnnotationCanvasView, NSWindow) {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.borderless], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        let canvas = AnnotationCanvasView(session: session)
-        canvas.contentInsets = NSEdgeInsetsZero
-        canvas.frame = try #require(window.contentView).bounds
-        window.contentView?.addSubview(canvas)
-        canvas.layoutSubtreeIfNeeded()
-        return (canvas, window)
-    }
-
-    /// A press, a drag when `end` differs, and a release, at points in the capture's pixels.
-    private func press(_ canvas: AnnotationCanvasView, in window: NSWindow, from start: CGPoint, to end: CGPoint? = nil) throws {
-        func event(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
-            try #require(NSEvent.mouseEvent(
-                with: type, location: canvas.windowPoint(forDocument: point), modifierFlags: [], timestamp: 0,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-            ))
-        }
-        canvas.mouseDown(with: try event(.leftMouseDown, at: start))
-        if let end { canvas.mouseDragged(with: try event(.leftMouseDragged, at: end)) }
-        canvas.mouseUp(with: try event(.leftMouseUp, at: end ?? start))
+        AnnotationSession(image: try whiteCapture(), scale: 1, tool: tool, defaults: defaults ?? scratch.make(), toolPreferences: preferences)
     }
 
     private func type(_ text: String, in canvas: AnnotationCanvasView) throws {
@@ -64,7 +29,7 @@ struct ToolsInHandTests {
 
     private func annotator(_ preferences: EditorToolPreferences) throws -> InPlaceAnnotationView {
         InPlaceAnnotationView(
-            frame: try picture(width: 800, height: 600), scale: 2, size: CGSize(width: 400, height: 300),
+            frame: try whiteCapture(width: 800, height: 600), scale: 2, size: CGSize(width: 400, height: 300),
             selection: CGRect(x: 80, y: 40, width: 200, height: 150),
             actions: .init(copy: { _ in }, save: { _ in }, openInEditor: { _ in }, cancel: {}), toolPreferences: preferences
         )
@@ -145,7 +110,7 @@ struct ToolsInHandTests {
 
     @Test func aKeptToolMakesOneMarkAfterAnother() throws {
         let session = try self.session(preferences(keeping: true))
-        let (canvas, window) = try self.canvas(for: session)
+        let (canvas, window) = mountCanvas(session)
         defer { window.close() }
         session.tool = .rectangle
         try press(canvas, in: window, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 80, y: 70))
@@ -161,7 +126,7 @@ struct ToolsInHandTests {
     func theClickThatFinishesAKeptTextStartsNoOther(keptBySettings: Bool) throws {
         let session = try self.session(tool: .text, preferences(keeping: keptBySettings))
         if !keptBySettings { session.lockTool(.text) }
-        let (canvas, window) = try self.canvas(for: session)
+        let (canvas, window) = mountCanvas(session)
         defer { window.close() }
         try press(canvas, in: window, from: CGPoint(x: 60, y: 60))
         try type("Hello", in: canvas)
@@ -178,7 +143,7 @@ struct ToolsInHandTests {
     /// Nothing written, nothing finished: the click moves the empty text to where it lands, kept in hand or not.
     @Test func aClickAwayFromAnEmptyKeptTextMovesIt() throws {
         let session = try self.session(tool: .text, preferences(keeping: true))
-        let (canvas, window) = try self.canvas(for: session)
+        let (canvas, window) = mountCanvas(session)
         defer { window.close() }
         try press(canvas, in: window, from: CGPoint(x: 60, y: 60))
         try press(canvas, in: window, from: CGPoint(x: 300, y: 160))
@@ -350,5 +315,41 @@ struct ToolsInHandTests {
         #expect(try chip(.highlighter, in: rail).toolTip == "Highlighter (H)\nSnaps to text. Hold ⌘ to draw freely.")
         preferences.keepsToolsInHand = false
         #expect(try chip(.arrow, in: rail).toolTip == "Arrow (A)\nDouble-click to keep it in hand.")
+    }
+
+    @Test(arguments: [true, false])
+    func theToolsMenuAndSpokenHelpFollowTheLockAndRemappedKey(keeping: Bool) throws {
+        let prefs = preferences(keeping: keeping)
+        let editor = EditorContentView(session: try session(prefs))
+        let rail = try #require(editor.subviews.compactMap { $0 as? ToolRail }.first)
+        let inline = try annotator(prefs)
+        let shortcuts = EditorShortcuts(defaults: scratch.make())
+        shortcuts.setKey(EditorKey("j"), for: .rectangle)
+        let event = try key("\t", keyCode: 48, modifiers: .option)
+        let hosts: [(AnnotationToolbar, AnnotationCanvasView)] = [(rail, editor.canvas), (inline.toolbar, inline.canvas)]
+        for (host, canvas) in hosts {
+            host.shortcuts = shortcuts
+            canvas.shortcuts = shortcuts
+            let rectangle = try chip(.rectangle, in: host)
+            doubleClick(rectangle)
+            #expect(rectangle.toolTip == "Rectangle (J)\nLocked. Click to unlock.")
+            #expect(rectangle.accessibilityHelp() == rectangle.toolTip)
+            #expect(rectangle.accessibilityValue() as? String == "Locked")
+            var menu: NSMenu?
+            canvas.onToolsMenu = { [weak host] in menu = host?.menu(for: $0) }
+            canvas.keyDown(with: event)
+            let tools = try #require(menu)
+            let index = try #require(tools.items.firstIndex { $0.title == "Unlock Tool" })
+            tools.performActionForItem(at: index)
+            #expect(!canvas.session.isToolLocked)
+            #expect(rectangle.toolTip == "Rectangle (J)\nDouble-click to keep it in hand.")
+            canvas.keyDown(with: event)
+            let lockMenu = try #require(menu)
+            let lock = try #require(lockMenu.items.firstIndex { $0.title == "Lock Tool" })
+            lockMenu.performActionForItem(at: lock)
+            #expect(canvas.session.isToolLocked)
+            #expect(rectangle.accessibilityCustomActions()?.first?.name == "Unlock Tool")
+        }
+        withExtendedLifetime((inline, editor)) {}
     }
 }

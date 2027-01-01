@@ -43,20 +43,33 @@ OhMyShot shows a brief notice and logs the error. Nothing goes to History, the c
 upload destination. If the display layout changes during a countdown, the timer is cancelled. Reconnecting
 the display does not restart it.
 
+To stop an active recording or finish a scrolling capture after the display layout changes, send
+`ohmyshot://record-screen` or `ohmyshot://scrolling-capture` without coordinates or a display.
+Caller approval still applies. If you supply a target, OhMyShot validates it before approval.
+Choosing a second scrolling area in All-In-One leaves the original running until you finish it.
+
 For `capture-fullscreen` and `self-timer`, `cursor=true` includes the pointer when it is inside the capture
 and `cursor=false` leaves it out. Omit `cursor` to use Settings. The option applies to this capture only.
 
 ### After a capture: `action`
 
-`action` is one of `copy`, `save`, `annotate`, `upload`, or `pin`. It is done on top of what Settings says
-should happen after a capture:
+The `action` parameter accepts `copy`, `save`, `annotate`, `upload`, or `pin`. Annotate and Pin skip automatic
+copying, saving, uploading and the Quick Access card. Other actions retain the applicable settings below.
+
+OhMyShot remembers the destination when you start a capture, including a timer or scrolling capture.
+Changing the destination before the transfer starts stops that request. Turning off automatic upload
+also stops a pending automatic request. After changing the folder, access policy or private parameters
+of a custom request, choose Upload again to use the new settings. Retry uses the original target.
+
+Scripts should check their result before continuing. The in-memory recovery notice for failed manual
+screenshots is reserved for interactive use.
 
 | `action`   | What happens                                                                                   |
 |------------|------------------------------------------------------------------------------------------------|
 | `copy`     | The capture is copied, even if Copy after capture is off.                                      |
 | `save`     | A copy is saved to the export folder, even if Save after capture is off. It is written in the format Settings › Screenshots chooses, and never asks for a name. |
 | `annotate` | The capture opens in the editor. No Quick Access card, nothing copied.                         |
-| `upload`   | The capture goes to the default upload destination. With none set up, nothing is captured.    |
+| `upload`   | The capture goes to the default destination. If Copy Link After Upload is enabled, the clipboard receives the link instead of the picture. With no destination set up, nothing is captured. |
 | `pin`      | The capture stays on screen as a pin where it was taken. No card, nothing copied.              |
 
 ### Commands
@@ -153,7 +166,9 @@ extension identifies the failed items and lets you send the available pictures o
 
 ## Shortcuts and Spotlight
 
-These actions appear in the Shortcuts app under OhMyShot:
+These actions appear in the Shortcuts app under OhMyShot. The optional After Capture choice follows the
+same [delivery rules](#after-a-capture-action) as the URL scheme. Pin and Annotate still return the
+screenshot file to the next action.
 
 | Action | Input | Output |
 |---|---|---|
@@ -213,7 +228,7 @@ Raycast opens the URL, the prompt names Raycast or command-line tools.
 | Annotate Clipboard Image | Opens the clipboard image in the editor. |
 | Pick Color, Measure, Draw on Screen, Guides & Layout | Open or toggle the corresponding screen tools. |
 | Save Replay | Runs `save-replay` on macOS 15 or later and saves the [full available buffer](#instant-replay) for each active display. |
-| Toggle Desktop Icons, Open Capture History, Restore Recently Closed, Open OhMyShot Settings | Toggle desktop icons, show history, restore the last closed card, or open Settings. |
+| Toggle Desktop Icons, Open Capture History, Restore Recently Closed, Open OhMyShot Settings | Toggle desktop icons, show history, undo a pending card deletion or restore the last closed card (repeat to restore more), or open Settings. |
 
 To try it, run `npm install && npm run dev` in `Integrations/Raycast`. Raycast then lists the commands. Its App
 preference chooses between OhMyShot and OhMyShot Dev. Before publishing to the Raycast Store, set `author` in
@@ -264,13 +279,21 @@ codex mcp add ohmyshot -- "/Applications/OhMyShot.app/Contents/MacOS/ohmyshot-mc
 | `get_project_state` | Returns structured JSON of zooms (up to 10×), follow-mouse settings, cuts, speeds, multi-clip segments & transitions, titles, freeze frames, audio, framing, and color adjustments. |
 | `get_telemetry` | Returns recorded clicks, keystroke counts, pointer metadata, and detected silent audio pauses (`detect_pauses`). |
 | `render_frame` | Renders a frame of the current timeline at `time` (seconds) and returns a PNG image so the agent can visually verify its edits. |
-| `apply_edits` | Applies an ordered batch of timeline edits (`add_zoom`, `update_zoom`, `remove_zoom`, `clear_zooms`, `add_cut`, `restore_cut`, `trim_start`, `trim_end`, `add_speed`, `remove_speed`, `split_clip`, `move_clip`, `duplicate_clip`, `delete_clip`, `update_clip`, `add_title`, `update_title`, `remove_title`, `add_freeze_frame`, `remove_freeze_frame`, `set_camera_options`, `set_frame`, `set_audio`, `set_color`) in a single undoable step. |
-| `remove_pauses` | Runs on-device silence detection and cuts long pauses in one undo step. |
+| `apply_edits` | Applies an ordered batch of timeline edits (`add_zoom`, `update_zoom`, `remove_zoom`, `clear_zooms`, `add_cut`, `restore_cut`, `trim_start`, `trim_end`, `add_speed`, `remove_speed`, `split_clip`, `move_clip`, `duplicate_clip`, `delete_clip`, `update_clip`, `add_title`, `update_title`, `remove_title`, `add_freeze_frame`, `remove_freeze_frame`, `set_camera_options`, `set_frame`, `set_audio`, `set_color`). |
+| `remove_pauses` | Runs on-device silence detection and cuts long pauses. |
 | `undo` / `redo` | Undoes or redoes the last edit step in the open Studio window. |
 | `export_video` | Renders and writes the finished MP4 to `output_path`. |
+
+### Selecting a project and checking edits
+
+Pass the project's UUID as `project_id` to target an open window. Leaving it out uses the frontmost Studio window. An invalid or unknown UUID returns an error, so a request for a closed window cannot change the active project. Supply only one project selector per request.
+
+For `split_clip`, `trim_start` and `trim_end`, give times in seconds on the source recording until you have a clip timeline. Then use seconds on the edited movie. Zoom times always refer to the primary recording. `render_frame` takes movie time and reports the actual frame time, the corresponding source time and the zoom scale. During a crossfade it reports both scales, with the incoming clip at the top level.
+
+Check `applied` and `warnings` after a batch. Only operations that changed the project count toward `applied`. If the connection closes before the bridge replies, inspect the project before trying again. The first request may already have changed it.
 
 ### Privacy and headless editing
 
 - The live bridge listens only on a user-owned Unix domain socket (`~/Library/Application Support/<bundle-id>/mcp.sock`, mode `0600`) — never on TCP or the network.
-- Every batch sent via `apply_edits` lands as a single named Undo step (`⌘Z`) in the Studio window.
-- Pass `project_path` pointing to an exported `.omsstudio` package to inspect, edit, render preview frames, or export headlessly even when OhMyShot isn't running.
+- Changes from one `apply_edits` batch share a single named Undo step (`⌘Z`) in the Studio window.
+- Pass `project_path` pointing to an exported `.omsstudio` package to inspect, edit, render preview frames, or export headlessly even when OhMyShot isn't running. These edits write directly to the package and have no Undo history. Keep a copy before editing.

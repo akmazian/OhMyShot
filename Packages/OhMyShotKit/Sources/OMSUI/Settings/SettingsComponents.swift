@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import OMSCore
 import SwiftUI
 
 /// The narrowest a settings pane gets, in points: room for its rows in English. A translation whose rows run longer
@@ -10,55 +12,118 @@ let paneWidth = CGFloat(Double(String(
     comment: "The narrowest a Settings pane gets, in points. Not words: raise the number if your language's rows are cut off."
 )) ?? 520)
 
-/// A settings pane in the classic two-column layout: short labels right-aligned in the first column,
-/// controls in the second, and groups split by dividers. Explanations wait behind one help button for each
-/// group, at the end of its first row, rather than sitting under every row. The pane fills the window beside the sidebar, its rows at the top, and
-/// scrolls when they are taller than the window.
+extension EnvironmentValues {
+    @Entry var settingsTab: SettingsTab?
+}
+
+private struct SettingsSectionNames: PreferenceKey {
+    static var defaultValue: [String] { [] }
+    static func reduce(value: inout [String], nextValue: () -> [String]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+extension View {
+    /// Derive the toolbar menu from what this pane actually renders, including
+    /// conditional groups such as installed model packs and shortcut groups.
+    func settingsSection(_ title: String) -> some View {
+        id(SettingsAnchor.section(title))
+            .preference(key: SettingsSectionNames.self, value: [title])
+    }
+}
+
+/// Both a form heading and a shortcut group can be a jump destination.
+struct SettingsSectionLabel: View {
+    let title: String
+    var isSearchRow = false
+    @Environment(SettingsSearchTarget.self) private var target: SettingsSearchTarget?
+    @Environment(\.settingsTab) private var tab
+
+    var body: some View {
+        let request = target?.request(for: tab)
+        let highlighted = request?.destination == .section(title) || (isSearchRow && request?.row == title)
+        Text(verbatim: title)
+            .font(.headline)
+            .foregroundStyle(highlighted ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A heading spans the grid without changing the width of either form column.
+struct SettingsHeading: View {
+    let title: String
+    var first = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            SettingsSectionLabel(title: title).fixedSize()
+            Rectangle().fill(.separator).frame(height: 1)
+        }
+        .padding(.top, first ? 0 : 7)
+        .gridCellUnsizedAxes(.horizontal)
+        .settingsSection(title)
+    }
+}
+
+/// One grid keeps labels, controls and help buttons aligned across the visible sections.
 struct SettingsPane<Rows: View>: View {
     /// How a row's label lines up with its controls: on the first line of text by default, or centered
     /// for controls without text, such as shortcut recorders.
     var alignment: Alignment = .leadingFirstTextBaseline
-    var spacing: CGFloat = 12
+    var spacing: CGFloat = 10
     @ViewBuilder var rows: Rows
     /// Where the sidebar's search sends the pane (absent in a pane shown on its own).
     @Environment(SettingsSearchTarget.self) private var target: SettingsSearchTarget?
+    @Environment(\.settingsTab) private var tab
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The last request of the search this pane has landed.
-    @State private var landed = 0
 
     var body: some View {
+        let request = target?.request(for: tab)
         ScrollViewReader { proxy in
             ScrollView {
                 Grid(alignment: alignment, horizontalSpacing: 10, verticalSpacing: spacing) {
                     rows
                 }
+                .frame(maxWidth: paneWidth + 80)
                 .padding(.horizontal, 24)
-                .padding(.vertical, 22)
+                .padding(.top, 16)
+                .padding(.bottom, 20)
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .onAppear { land(proxy) }
-            .onChange(of: target?.request) { land(proxy) }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                // The bottom padding can run below the fold without hiding a setting.
+                geometry.contentSize.height - 20 > geometry.containerSize.height
+            } action: { [target, tab] _, scrollable in
+                guard let target, let tab else { return }
+                target.setScrollable(scrollable, for: tab)
+            }
+            .onPreferenceChange(SettingsSectionNames.self) { [target, tab] titles in
+                guard let target, let tab else { return }
+                target.setSections(titles, for: tab)
+            }
+            .task(id: request) {
+                guard let target, let request else { return }
+                do {
+                    // Scroll after initial layout, then after any content loaded on appearance has taken its room.
+                    for delay in [50, 350] {
+                        try await Task.sleep(for: .milliseconds(delay))
+                        guard target.request == request else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            switch request.destination {
+                            case .section(let section):
+                                proxy.scrollTo(SettingsAnchor.section(section), anchor: .top)
+                            case .row(let row):
+                                proxy.scrollTo(row, anchor: .center)
+                            }
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(1600))
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { target.clear(request) }
+                } catch { return }
+            }
         }
         .frame(minWidth: paneWidth, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    /// Scrolls the row a search opened the pane on into view and lights its title up for a moment, once per search.
-    private func land(_ proxy: ScrollViewProxy) {
-        guard let target, target.request != landed else { return }
-        landed = target.request
-        guard let row = target.row else { return }
-        target.lit = row
-        Task {
-            // Once the pane is laid out, and again once what it loads as it appears (the model packs, say) has
-            // taken its room: a pane opened for the first time grows under the first scroll.
-            for delay in [50, 350] {
-                try? await Task.sleep(for: .milliseconds(delay))
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo(row, anchor: .center) }
-            }
-            try? await Task.sleep(for: .milliseconds(1600))
-            if target.lit == row { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { target.lit = nil } }
-        }
     }
 }
 
@@ -75,6 +140,7 @@ struct SettingsRow<Content: View>: View {
     var help: [HelpTopic] = []
     @ViewBuilder var content: Content
     @Environment(SettingsSearchTarget.self) private var target: SettingsSearchTarget?
+    @Environment(\.settingsTab) private var tab
 
     init(_ label: Text? = nil, labelWidth: CGFloat? = nil, help: [HelpTopic] = [], @ViewBuilder content: () -> Content) {
         self.label = label
@@ -90,23 +156,57 @@ struct SettingsRow<Content: View>: View {
     }
 
     var body: some View {
+        let useFormWidth = tab != nil && tab != .shortcuts && labelWidth == nil
+        let highlighted = anchor != nil && target?.request(for: tab)?.row == anchor
         GridRow {
             Group {
                 if let labelWidth {
                     (label ?? Text(verbatim: "")).frame(width: labelWidth, alignment: .trailing)
                 } else {
-                    label ?? Text(verbatim: "")
+                    (label ?? Text(verbatim: ""))
+                        .frame(minWidth: useFormWidth ? 92 : nil, alignment: .trailing)
                 }
             }
             // The row a search opened the pane on says so in the accent for a moment, as a selection would.
-            .foregroundStyle(anchor != nil && target?.lit == anchor ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            .foregroundStyle(highlighted ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             .id(anchor)
             .gridColumnAlignment(.trailing)
             content
+                .frame(maxWidth: useFormWidth ? .infinity : nil, alignment: .leading)
+                .background {
+                    if highlighted {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(.tint.opacity(0.10))
+                            .padding(.horizontal, -5).padding(.vertical, -3)
+                            .allowsHitTesting(false)
+                    }
+                }
             if !help.isEmpty {
                 GroupHelp(help)
             }
         }
+    }
+}
+
+struct CardCloseDelayPicker: View {
+    let delays: [Int]
+    @Binding var selection: Int
+    let label: Text
+
+    var body: some View {
+        Picker(selection: $selection) {
+            ForEach(delays, id: \.self) { seconds in
+                if seconds == 0 {
+                    Text("Never", bundle: .module).tag(seconds)
+                } else if seconds == 1 {
+                    Text("After 1 second", bundle: .module).tag(seconds)
+                } else {
+                    Text("After \(seconds) seconds", bundle: .module).tag(seconds)
+                }
+            }
+        } label: { label }
+        .labelsHidden()
+        .fixedSize()
     }
 }
 
@@ -206,12 +306,10 @@ struct SecretInput: View {
     @Binding var text: String
     let isStored: Bool
     let label: Text
-    /// A secret the form can do without, such as the key of a service on this Mac.
-    var isOptional = false
 
     var body: some View {
         HStack(spacing: 6) {
-            SecureField(text: $text, prompt: isStored ? Text("Saved in Keychain", bundle: .module) : isOptional ? Text("Optional", bundle: .module) : Text("Required", bundle: .module)) { label }
+            SecureField(text: $text, prompt: isStored ? Text("Saved in Keychain", bundle: .module) : Text("Required", bundle: .module)) { label }
                 .labelsHidden()
             // The lock takes the help button's place, so this field ends where the others do.
             ZStack {
@@ -245,8 +343,7 @@ struct SettingsTestRow: View {
     var help: Text?
     /// Whether a success is a link, which can be selected and is cut in the middle when long; else a sentence.
     var succeedsWithLink = false
-    /// Optional cancellation action offered while `state == .running`.
-    var cancel: (() -> Void)? = nil
+    let cancel: () -> Void
     let run: () -> Void
 
     var body: some View {
@@ -261,12 +358,10 @@ struct SettingsTestRow: View {
                 }
                 if state == .running {
                     ProgressView().controlSize(.small)
-                    if let cancel {
-                        Button(action: cancel) {
-                            Text("Cancel", bundle: .module)
-                        }
-                        .controlSize(.small)
+                    Button(action: cancel) {
+                        Text("Cancel", bundle: .module)
                     }
+                    .controlSize(.small)
                 }
             }
             switch state {
@@ -344,6 +439,18 @@ struct SettingsMoreMenu<Items: View>: View {
 }
 
 extension View {
+    func editableSettingsRow(edit: @escaping () -> Void, @ViewBuilder menuItems: @escaping () -> some View) -> some View {
+        padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2, perform: edit)
+            .contextMenu {
+                Button(action: edit) { Text("Edit…", bundle: .module) }
+                Divider()
+                menuItems()
+            }
+    }
+
     /// The well a settings list or document sits in: a faint fill under rounded corners and a hairline edge.
     /// `clipped`, the content is cut to the corners too, for one that scrolls under them.
     func settingsWell(clipped: Bool = false) -> some View {
@@ -371,5 +478,54 @@ private struct SettingsWell: ViewModifier {
                 lineWidth: contrast == .increased ? 1 : 0.5
             )
         )
+    }
+}
+
+/// Keep the permission prompt and its retry button together. Request access only on an explicit action.
+struct AccessibilityToggle: View {
+    @Binding var isOn: Bool
+    let permissions: PermissionCenter?
+    let title: Text
+    let warning: Text
+    /// Whether macOS was asked lives in UserDefaults, outside PermissionCenter’s observed statuses.
+    @State private var askRevision = 0
+
+    var body: some View {
+        let _ = askRevision
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: Binding(get: { isOn }, set: { on in
+                isOn = on
+                if on { allow() }
+            })) { title }
+            if isOn, let permissions, permissions.status(of: .accessibility) != .granted {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    SettingsWarning(warning)
+                    Button(action: allow) {
+                        permissions.hasAsked(.accessibility) ? Text("Open System Settings", bundle: .module) : Text("Allow…", bundle: .module)
+                    }
+                    .accessibilityLabel(Text(verbatim: permissions.hasAsked(.accessibility)
+                        ? Permission.accessibility.openSettingsLabel : Permission.accessibility.allowLabel))
+                    .controlSize(.small)
+                }
+            }
+        }
+        .onAppear { if isOn { permissions?.refresh([.accessibility]) } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if isOn { permissions?.refresh([.accessibility]) }
+        }
+    }
+
+    private func allow() {
+        guard let permissions else { return }
+        permissions.refresh([.accessibility])
+        guard permissions.status(of: .accessibility) != .granted else { return }
+        if permissions.hasAsked(.accessibility) {
+            permissions.openSystemSettings(for: .accessibility)
+        } else {
+            Task {
+                await permissions.request(.accessibility)
+                askRevision += 1
+            }
+        }
     }
 }

@@ -103,7 +103,7 @@ public enum EditorShortcut: String, CaseIterable, Codable, Sendable {
     case smaller
     /// A step up them.
     case larger
-    /// The picture copied as it is now: in the editor's window without closing it, in place as the outcome.
+    /// Copies the current picture. In-place Mark Up finishes, and the editor closes if requested in Settings.
     case copy
     /// The picture saved to the export folder.
     case save
@@ -247,6 +247,11 @@ public final class EditorShortcuts {
         case openInEditor
         case pin
         case upload
+    }
+
+    /// Contextual only. A window editor or an in-place selection without a preset may still use this binding.
+    public nonisolated static func isInPlaceBackgroundKey(_ key: EditorKey) -> Bool {
+        key == EditorKey("b", modifiers: [.shift, .command])
     }
 
     /// Whether the editor keeps `key` for something Settings doesn't change, so that no action can have it: Return and

@@ -30,6 +30,15 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     /// Drawing in place over the capture overlay: the picture at the screen's own size under the frozen
     /// screen's pixels, no zoom, no window chrome, the drawing tools only. Set by `configureInPlace`.
     public private(set) var isInPlace = false
+    /// The tool the editor's window opened with, which nobody picked up: Escape doesn't stop to put it down.
+    var openingTool: AnnotationTool?
+
+    /// A tool chosen by hand, the one already in hand included, is one for Escape to put down. Crop and Background
+    /// are passing modes, which go back to the tool in hand before them.
+    func toolChosen(_ tool: AnnotationTool) {
+        if !tool.isPictureMode { openingTool = nil }
+    }
+
     /// In place: a right-click on the canvas away from every mark, for the host to back out a step.
     public var onRightClickAway: (() -> Void)?
 
@@ -53,6 +62,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     public var cursorOverride: ((CGPoint) -> NSCursor?)?
     /// The keys that pick tools and do the editing actions, as Settings › Shortcuts has them.
     var shortcuts: EditorShortcuts = .shared
+    /// The same kept colors the style capsule numbers after the standard inks.
+    var savedColors = SavedColors.shared
     public var onCopy: (() -> Void)?
     /// Return with nothing of its own to do (no crop or background to finish, no text mark to open): the editor copies
     /// and closes, as Return copies and finishes in place. Not called in place, where the toolbar has Return.
@@ -60,10 +71,27 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     public var onSave: (() -> Void)?
     public var onSaveProject: (() -> Void)?
     public var onSaveAs: (() -> Void)?
+    var onToolsMenu: ((NSEvent) -> Void)?
+    /// nil lets a saved custom binding run. false leaves the key with the focused editor.
+    var onBackgroundShortcut: ((NSEvent) -> Bool?)?
     public var onPrint: (() -> Void)?
     /// Asks for the size to scale the picture to, which the host shows its own way.
     public var onImageSize: (() -> Void)?
+    /// A narrow uncovered strip can sit inside the hit slop of a mask or its handle.
+    /// Keep the selection (and thus the visible style) until the gesture resolves.
+    private struct SuggestionPress {
+        let target: RedactionSuggestion
+        let location: CGPoint
+        let revision: UInt64
+        let selection: [Annotation.ID]
+
+        func isClick(at point: CGPoint) -> Bool {
+            hypot(point.x - location.x, point.y - location.y) < 4
+        }
+    }
+
     private enum Drag {
+        indirect case suggestion(SuggestionPress, continuing: Drag)
         /// A shape dragged out from `start`; `beyondClick` once the pointer has gone 4 points or more from
         /// it, so it draws rather than clicks.
         case creating(id: Annotation.ID, tool: AnnotationTool, start: CGPoint, beyondClick: Bool)
@@ -91,7 +119,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         var editsMarks: Bool {
             switch self {
             case .creating, .drawing, .highlighting, .moving, .reshaping, .scaling, .rotating: true
-            case .cropping, .panning, .marquee: false
+            case .cropping, .panning, .marquee, .suggestion: false
             }
         }
     }
@@ -168,10 +196,13 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         didSet { updateCanvasClipping() }
     }
     private var editing: TextEditing?
+    /// A frame left at the committed crop follows Undo and Redo. A new draft stays independent.
+    private var cropTracksCanvas = false
     /// The crop being chosen while the crop tool is in hand, in capture pixels. The crop frame shows it,
     /// and shows only while there is one.
     private var cropRect: CGRect? {
         didSet {
+            cropTracksCanvas = cropRect == session.document.canvas
             cropLayer.isHidden = cropRect == nil
             if let cropRect {
                 cropLayer.frameRect = viewRect(cropRect)
@@ -185,6 +216,9 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
 
     /// The live pixel dimension pill text currently displayed on the crop overlay.
     var cropDimensionText: String? { cropLayer.dimensionText }
+    /// The last click on a tool's chip and whether it took the tool's lock off, so the second click of a double-click
+    /// keeps a lock it took off off and locks a tool it picked up, even one Settings keep in hand.
+    private var firstClick: (tool: AnnotationTool, at: ContinuousClock.Instant, unlocked: Bool)?
     /// Whether Space is held down: pans a zoomed-in canvas, or in place moves the capture selection.
     public private(set) var isSpaceHeld = false
     /// The action Settings gave Space, from a press of it here until it is let go, which does the action: dropped once
@@ -237,14 +271,12 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         canvasLayer.masksToBounds = true
         canvasLayer.addSublayer(backdropLayer)
         canvasLayer.addSublayer(cardLayer)
-        watermarkLayer.zPosition = 10
         watermarkLayer.isHidden = true
         canvasLayer.addSublayer(watermarkLayer)
         pictureLayer.shadowColor = .black
         pictureLayer.shadowOpacity = 0.12
         pictureLayer.shadowRadius = 10
         pictureLayer.shadowOffset = CGSize(width: 0, height: 4)
-        pictureLayer.borderWidth = 0.5
         // A window captured with its shadow is transparent around the window: a box shadow or edge
         // around it would draw a rectangle that is not in the picture.
         pictureLayer.isHidden = !captureHasOpaqueCorners
@@ -260,10 +292,9 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         syncMarks()
         // Magnifiers in a document opened with them show what is under them from the start.
         updateLenses()
-        // An editor that opens with the redaction tool in hand reads the capture for its suggestions now,
-        // and one that opens with the highlighter for its lines of text.
-        if session.tool == .redact { session.findRedactionsIfNeeded() }
-        if session.tool == .highlighter { session.findTextLinesIfNeeded() }
+        // The initial tool was already active before the canvas started observing changes.
+        if session.tool == .crop { startCrop() }
+        session.retryReadingForTool()
         // Pictures dropped on the canvas are combined into the capture.
         registerForDraggedTypes([.fileURL, .png, .tiff])
         setAccessibilityElement(true)
@@ -355,7 +386,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         return min(1 / session.document.scale, area.width / canvas.width, area.height / canvas.height)
     }
 
-    private func viewPoint(_ point: CGPoint) -> CGPoint {
+    func viewPoint(_ point: CGPoint) -> CGPoint {
         let canvas = shownCanvas
         return CGPoint(x: canvasFrame.minX + (point.x - canvas.minX) * zoom, y: canvasFrame.minY + (point.y - canvas.minY) * zoom)
     }
@@ -538,11 +569,34 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     ///   with Reduce Motion.
     func updateSuggestions(fadingIn: Bool = false) {
         let open = showsRedactionSuggestions && drag?.hidesSuggestions != true ? session.openRedactionSuggestions : []
+        let previous = suggestions.count
         suggestions.show(open, in: host.bounds, fadingIn: fadingIn) { viewRect(session.coveringRect(of: $0)) }
+        if previous != open.count { updateAccessibility() }
+    }
+
+    /// A click on an existing mask still selects it. Only the uncovered part of the text
+    /// can take precedence over a handle or the tolerance around an existing mark.
+    private func suggestedClick(at point: CGPoint) -> RedactionSuggestion? {
+        guard showsRedactionSuggestions, drag?.hidesSuggestions != true,
+              let suggestion = session.redactionSuggestion(at: point) else { return nil }
+        if session.document.redactedRects.contains(where: { $0.standardized.contains(point) }) { return nil }
+        if !suggestion.rect.contains(point) {
+            let location = viewPoint(point)
+            if session.selection.count == 1, let item = session.selectedItems.first, handle(at: location, of: item) != nil { return nil }
+            if groupHandle(at: location) != nil { return nil }
+        }
+        if session.tool == .select, let hit = hitItem(at: point) {
+            guard suggestion.rect.contains(point) else { return nil }
+            switch hit.shape {
+            case .redaction, .image: break
+            default: return nil
+            }
+        }
+        return suggestion
     }
 
     public func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
-        guard let suggestion = session.redactionSuggestion(at: documentPoint(point)) else { return "" }
+        guard let suggestion = suggestedClick(at: documentPoint(point)) else { return "" }
         return suggestion.label + "\n" + String(localized: "Click to redact", bundle: .module)
     }
 
@@ -640,8 +694,6 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         CATransaction.commit()
     }
 
-    /// Places a mark's layer over the part of the mark on screen. Images lie in the kept part of the
-    /// capture, under the spotlight; other marks over everything.
     /// The watermark over the part of the canvas on screen, or hidden without one.
     private func updateWatermarkLayer(frames: Frames) {
         guard let watermark = session.document.watermark, !watermark.isBlank else {
@@ -828,19 +880,23 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         }
         if event.momentumPhase != [] {
             // A flick that stepped a counter coasts out swallowed, never a pan or more steps; others pass.
-            if counterWheel != nil {
-                endCounterWheel()
-                counterWheelCoasts = true
-            }
+            if counterWheel != nil { endCounterWheel(coasting: true) }
             let swallowed = counterWheelCoasts
             if event.momentumPhase == .ended || event.momentumPhase == .cancelled { counterWheelCoasts = false }
             return swallowed
         }
         counterWheelCoasts = false
+        if event.phase == .began || event.phase == .mayBegin { endCounterWheel() }
+        // Finger lift and the first momentum delta can arrive as separate events.
+        if event.phase == .cancelled || (event.phase == .ended && event.scrollingDeltaY == 0) {
+            let consumed = counterWheel != nil
+            endCounterWheel(coasting: event.phase == .ended)
+            return consumed
+        }
         let point = documentPoint(convert(event.locationInWindow, from: nil))
         guard let item = hitItem(at: point), session.selection.contains(item.id), case .counter = item.shape else {
-            endCounterWheel()
-            return false
+            endCounterWheel(coasting: event.phase == .ended)
+            return counterWheelCoasts
         }
         // Another change under way (a drag of the selection's frame) is left to finish first.
         if session.isInLiveChange { return true }
@@ -877,8 +933,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
                 VoiceOver.announce(counter.label, from: self)
             }
         }
-        if event.phase == .ended || event.phase == .cancelled {
-            endCounterWheel()
+        if event.phase == .ended {
+            endCounterWheel(coasting: true)
         } else if !event.hasPreciseScrollingDeltas || event.phase == [] {
             // A mouse wheel has no phases: its gesture ends when the notches stop.
             counterWheel?.idle?.cancel()
@@ -890,7 +946,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     }
 
     /// The wheel's gesture is over: the next notch, even on the same counter, is a new undo step.
-    private func endCounterWheel() {
+    private func endCounterWheel(coasting: Bool = false) {
+        counterWheelCoasts = coasting && counterWheel != nil
         guard let wheel = counterWheel else { return }
         counterWheel = nil
         wheel.idle?.cancel()
@@ -903,6 +960,10 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         syncEditingWithDocument()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if session.tool == .crop, shownTransform != session.document.transform || (cropTracksCanvas && cropRect != session.document.canvas) {
+            cropRect = session.document.canvas
+            session.setCropRatio(.free)
+        }
         let picture = showCurrentPicture()
         syncMarks()
         if picture { refreshMarksOverReplacedPicture() }
@@ -945,7 +1006,6 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             updateRedaction(layer)
             updateGround(layer)
         }
-        if session.tool == .crop { cropRect = session.document.canvas }
     }
 
     func syncChangedSelection() {
@@ -993,11 +1053,10 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
                 }
                 if layer.mark != item {
                     let reshaped = layer.mark.shape != item.shape
+                    let widthChanged = layer.mark.style.lineWidth != item.style.lineWidth
                     layer.mark = item
-                    if reshaped {
-                        updateRedaction(layer)
-                        updateGround(layer)
-                    }
+                    if reshaped { updateRedaction(layer) }
+                    if reshaped || widthChanged { updateGround(layer) }
                 }
             } else {
                 layer = MarkLayer(mark: item)
@@ -1206,25 +1265,49 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         selectionLayer.outlines = outlines
     }
 
+    func recordToolClick(_ tool: AnnotationTool, unlocked: Bool) {
+        firstClick = (tool, .now, unlocked)
+        window?.makeFirstResponder(self)
+    }
+
+    enum ToolLockTrigger { case doubleClick, accessibility }
+
+    /// The second mouse click completes the first. An accessibility command acts on the current lock.
+    func toggleToolLock(_ tool: AnnotationTool, trigger: ToolLockTrigger, from source: NSView) {
+        guard tool.isPutDownAfterMark else { return }
+        cancelSpaceTap()
+        toolChosen(tool)
+        let unlock: Bool
+        if trigger == .doubleClick, let firstClick, firstClick.tool == tool,
+           firstClick.at.duration(to: .now) <= .seconds(NSEvent.doubleClickInterval) {
+            unlock = firstClick.unlocked
+        } else {
+            unlock = session.tool == tool && session.isToolLocked
+        }
+        firstClick = nil
+        if unlock {
+            session.isToolLocked = false
+            VoiceOver.announce(String(localized: "\(tool.name) unlocked", bundle: .module), from: source)
+        } else {
+            session.lockTool(tool)
+            VoiceOver.announce(String(localized: "\(tool.name) locked", bundle: .module), from: source)
+        }
+        window?.makeFirstResponder(self)
+    }
+
     func toolChanged() {
         keyboardPlacement = nil
         endEditing()
         cancelColorPicker()
         if session.tool != .select { session.select([]) }
         if session.tool == .crop {
-            cropRect = session.document.canvas
-            // Each crop starts free: the frame is the whole canvas, which a ratio may not fit.
-            session.setCropRatio(.free)
+            startCrop()
             // The whole capture shows while cropping.
-            userZoom = nil
-            focus = nil
-            updateViewport()
+            zoomToFit()
         } else if let cropRect {
             self.cropRect = nil
             applyCrop(cropRect)
-            userZoom = nil
-            focus = nil
-            updateViewport()
+            zoomToFit()
         }
         // Cropping shows the whole picture, which erasures past the canvas cover too.
         refreshRedactionsIfNeeded()
@@ -1233,6 +1316,12 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     }
 
     // MARK: Crop
+
+    /// Each crop starts free: the frame is the whole canvas, which a ratio may not fit.
+    private func startCrop() {
+        cropRect = session.document.canvas
+        session.setCropRatio(.free)
+    }
 
     /// Applies the crop being chosen; the crop tool stays in hand.
     public func commitCrop() {
@@ -1319,10 +1408,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         isPickingColor = false
         eyedropperSnapshot = nil
         selectionLayer.eyedropperPreview = nil
-        if let window {
-            let location = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(location) { updateCursor(at: location) }
-        }
+        refreshCursorAtPointer()
         onColorPickerChange?()
     }
 
@@ -1444,11 +1530,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     /// The corner of the box around several selected marks under `viewPoint`.
     private func groupHandle(at viewPoint: CGPoint) -> (handle: Handle, box: CGRect)? {
         guard let box = groupBox else { return nil }
-        let reach = SelectionLayer.handleSize / 2 + 4
-        return Self.groupHandles(of: box).first { candidate in
-            let point = self.viewPoint(candidate.point)
-            return hypot(point.x - viewPoint.x, point.y - viewPoint.y) <= reach
-        }.map { ($0.handle, box) }
+        return handle(at: viewPoint, among: Self.groupHandles(of: box)).map { ($0, box) }
     }
 
     /// Several marks scaled from `box` to `target` (document pixels): each carried by the same map, as a picture's
@@ -1493,9 +1575,12 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     }
 
     private func handle(at viewPoint: CGPoint, of item: Annotation) -> Handle? {
+        handle(at: viewPoint, among: item.handles(scale: session.document.scale))
+    }
+
+    private func handle(at viewPoint: CGPoint, among candidates: [(handle: Handle, point: CGPoint)]) -> Handle? {
         let reach = SelectionLayer.handleSize / 2 + 4
-        let scale = session.document.scale
-        return item.handles(scale: scale).first { candidate in
+        return candidates.first { candidate in
             let point = self.viewPoint(candidate.point)
             return hypot(point.x - viewPoint.x, point.y - viewPoint.y) <= reach
         }?.handle
@@ -1505,12 +1590,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         guard let cropRect else { return nil }
         let frame = viewRect(cropRect)
         let reach: CGFloat = 10
-        let points: [(Handle, CGPoint)] = [
-            (.topLeft, CGPoint(x: frame.minX, y: frame.minY)), (.topRight, CGPoint(x: frame.maxX, y: frame.minY)),
-            (.bottomRight, CGPoint(x: frame.maxX, y: frame.maxY)), (.bottomLeft, CGPoint(x: frame.minX, y: frame.maxY)),
-        ]
-        if let corner = points.first(where: { hypot($0.1.x - viewPoint.x, $0.1.y - viewPoint.y) <= reach + 4 }) {
-            return corner.0
+        if let corner = Self.groupHandles(of: frame).first(where: { hypot($0.point.x - viewPoint.x, $0.point.y - viewPoint.y) <= reach + 4 }) {
+            return corner.handle
         }
         let insideX = viewPoint.x > frame.minX && viewPoint.x < frame.maxX
         let insideY = viewPoint.y > frame.minY && viewPoint.y < frame.maxY
@@ -1537,7 +1618,6 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
                     session.changeBackdrop(String(localized: "Background", bundle: .module)) { $0.fill = .color(sampled.withAlpha(1)) }
                 } else {
                     session.changeSettings(String(localized: "Color", bundle: .module)) { $0.color = sampled }
-                    refreshEditingStyle()
                 }
             }
             cancelColorPicker()
@@ -1556,13 +1636,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         let command = event.modifierFlags.contains(.command)
 
         if session.tool == .crop, let cropRect {
-            if let handle = cropHandle(at: location) {
-                drag = .cropping(handle: handle, start: point, original: cropRect)
-            } else if viewRect(cropRect).contains(location) {
-                drag = .cropping(handle: nil, start: point, original: cropRect)
-            } else {
-                drag = .cropping(handle: .bottomRight, start: point, original: CGRect(origin: point, size: .zero))
-            }
+            drag = .cropping(handle: cropHandle(at: location), start: point, original: cropRect)
             cropLayer.showsThirds = true
             return
         }
@@ -1598,13 +1672,23 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             return
         }
 
+        func deferForSuggestion(_ continuation: @autoclosure () -> Drag) -> Bool {
+            guard event.clickCount == 1, event.modifierFlags.isDisjoint(with: [.shift, .option, .command, .control]),
+                  let suggestion = suggestedClick(at: point) else { return false }
+            let press = SuggestionPress(target: suggestion, location: location, revision: session.documentRevision, selection: session.selection)
+            drag = .suggestion(press, continuing: continuation())
+            return true
+        }
+
         if session.selection.count == 1, let item = session.selectedItems.first, let handle = handle(at: location, of: item) {
+            if deferForSuggestion(.reshaping(handle: handle, original: item)) { return }
             session.beginLiveChange()
             drag = .reshaping(handle: handle, original: item)
             return
         }
 
         if let (handle, box) = groupHandle(at: location) {
+            if deferForSuggestion(.scaling(handle: handle, originals: session.selectedItems, box: box)) { return }
             session.beginLiveChange()
             drag = .scaling(handle: handle, originals: session.selectedItems, box: box)
             return
@@ -1624,6 +1708,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
                 session.select(selection)
                 return
             }
+            if deferForSuggestion(.moving(start: point, originals: session.selection.contains(item.id) ? session.selectedItems : [item])) { return }
             if !session.selection.contains(item.id) { session.select([item.id]) }
             session.beginLiveChange()
             var originals = session.selectedItems
@@ -1649,7 +1734,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
                 onCopy?()
                 return
             }
-            if !shift, session.currentKind == .redact, session.acceptRedactionSuggestion(at: point) {
+            if !shift, let suggestion = suggestedClick(at: point), session.acceptRedactionSuggestion(suggestion) {
                 return
             }
             if !shift { session.select([]) }
@@ -1657,7 +1742,9 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             selectionLayer.marqueeRect = nil
             return
         }
-        session.select([])
+        // Keep the visible style through a click on a suggestion. A real drag clears the
+        // selection on its first live update and draws with the tool's own defaults.
+        if tool != .redact || session.redactionSuggestion(at: point) == nil { session.select([]) }
         if tool.dragsShape {
             // Dragged out from the press, corner to corner or end to end.
             session.beginLiveChange()
@@ -1705,6 +1792,20 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         let shift = event.modifierFlags.contains(.shift)
         var document = session.document
         switch drag {
+        case .suggestion(let press, let continuation):
+            guard !press.isClick(at: location) else { return }
+            guard session.documentRevision == press.revision, session.selection == press.selection, showsRedactionSuggestions else {
+                self.drag = nil
+                return
+            }
+            if case .moving(_, let originals) = continuation {
+                session.select(originals.map(\.id))
+                NSCursor.closedHand.set()
+            }
+            session.beginLiveChange()
+            self.drag = continuation
+            // Deliver the first real movement too. Returning to the start remains a drag.
+            mouseDragged(with: event)
         case .creating(let id, let tool, let start, let beyondClick):
             if !beyondClick, hypot(location.x - viewPoint(start).x, location.y - viewPoint(start).y) >= 4 {
                 self.drag = .creating(id: id, tool: tool, start: start, beyondClick: true)
@@ -1778,8 +1879,10 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             var rect: CGRect
             if let handle {
                 rect = croppedRect(original, dragging: handle, to: point, keepingShape: shift)
-            } else {
+            } else if original.contains(start) {
                 rect = original.offsetBy(dx: point.x - start.x, dy: point.y - start.y)
+            } else {
+                rect = croppedRect(CGRect(origin: start, size: .zero), dragging: .bottomRight, to: point, keepingShape: shift)
             }
             cropRect = rect.standardized
         case .panning(let start, let originalFocus):
@@ -1833,6 +1936,10 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             onViewportChange?()
         }
         switch drag {
+        case .suggestion(let press, _):
+            guard press.isClick(at: location), session.documentRevision == press.revision,
+                  session.selection == press.selection, showsRedactionSuggestions else { return }
+            session.acceptRedactionSuggestion(press.target)
         case .creating(let id, let tool, let start, _):
             let startView = viewPoint(start)
             let clicked = hypot(location.x - startView.x, location.y - startView.y) < 4
@@ -1847,7 +1954,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             } else if clicked || session.document.item(id) == nil {
                 session.cancelLiveChange()
                 // A click with the redaction tool on a suggestion covers it.
-                if tool == .redact { session.acceptRedactionSuggestion(at: start) }
+                if tool == .redact, let suggestion = suggestedClick(at: start) { session.acceptRedactionSuggestion(suggestion) }
                 return
             }
             session.fitCanvas(holding: [id])
@@ -1887,11 +1994,11 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             default: String(localized: "Resize", bundle: .module)
             }
             session.endLiveChange(actionName: name)
-        case .cropping:
+        case .cropping(_, _, let original):
             cropLayer.showsThirds = false
             if let cropRect, cropRect.width < 8 || cropRect.height < 8 {
                 // A click without a drag: keep the crop as it was.
-                self.cropRect = session.document.canvas
+                self.cropRect = original
             }
         case .panning:
             break
@@ -1928,9 +2035,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             var document = session.document
             document.items[index].shape = Shape.highlight(along: points, snapping: snapping, freely: freely)
             session.updateLive(document)
-        } else if drag == nil, let window {
-            let location = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(location) { updateCursor(at: location) }
+        } else if drag == nil {
+            refreshCursorAtPointer()
         }
     }
 
@@ -1985,14 +2091,14 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     /// Turns the selected marks upright again.
     @objc func straightenSelection(_ sender: Any?) {
         var document = session.document
-        var changed = false
+        var changed: [Annotation.ID] = []
         for id in session.selection {
             guard let index = document.index(of: id), document.items[index].isTurned else { continue }
             document.items[index] = document.items[index].rotated(to: 0)
-            changed = true
+            changed.append(id)
         }
-        guard changed else { return }
-        session.commit(document, actionName: String(localized: "Straighten", bundle: .module))
+        guard !changed.isEmpty else { return }
+        session.commit(session.fitted(document, holding: changed), actionName: String(localized: "Straighten", bundle: .module))
     }
 
     // MARK: Combining
@@ -2180,6 +2286,9 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
             } else {
                 cursor = .crosshair
             }
+        } else if NSEvent.modifierFlags.isDisjoint(with: [.shift, .option, .command, .control]),
+                  suggestedClick(at: documentPoint(location)) != nil {
+            cursor = .pointingHand
         } else if let knob = rotationKnob(), hypot(knob.point.x - location.x, knob.point.y - location.y) <= SelectionLayer.handleSize / 2 + 4 {
             cursor = .openHand
         } else if session.selection.count == 1, let item = session.selectedItems.first, let handle = handle(at: location, of: item) {
@@ -2190,8 +2299,6 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         } else if (session.tool == .select || NSEvent.modifierFlags.contains(.command)),
                   hitItem(at: documentPoint(location), pressing: true, includingInterior: NSEvent.modifierFlags.contains(.command)) != nil {
             cursor = .openHand
-        } else if showsRedactionSuggestions, session.redactionSuggestion(at: documentPoint(location)) != nil {
-            cursor = .pointingHand
         } else {
             cursor = switch session.tool {
             case .select: .arrow
@@ -2207,7 +2314,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         cursor.set()
     }
 
-    private static func resizeCursor(for handle: Handle) -> NSCursor {
+    static func resizeCursor(for handle: Handle) -> NSCursor {
         switch handle {
         case .topLeft: NSCursor.frameResize(position: .topLeft, directions: .all)
         case .top: NSCursor.frameResize(position: .top, directions: .all)
@@ -2265,11 +2372,23 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     }
 
     func cancelDragWithEscape() -> Bool {
-        if case .marquee(_, let initialSelection, _) = drag {
+        if case .suggestion = drag {
+            drag = nil
+            onViewportChange?()
+        } else if case .marquee(_, let initialSelection, _) = drag {
             drag = nil
             selectionLayer.marqueeRect = nil
             session.select(initialSelection)
-        } else if session.isInLiveChange {
+        } else if case .panning(_, let originalFocus) = drag {
+            drag = nil
+            if userZoom != nil {
+                focus = originalFocus
+                updateViewport()
+            } else {
+                onViewportChange?()
+            }
+            refreshCursorAtPointer()
+        } else if drag?.editsMarks == true, session.isInLiveChange {
             // Cleared before the document goes back, so the suggestions a redaction drawn by hand set
             // aside show again as it goes.
             drag = nil
@@ -2314,7 +2433,11 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         let isCanvas = window?.firstResponder === self
         let isTextEditor = editing != nil && window?.firstResponder === editing?.view
         guard isCanvas || isTextEditor else { return super.performKeyEquivalent(with: event) }
+        if let result = onBackgroundShortcut?(event) { return result }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if isCanvas, event.keyCode == 48, flags.subtracting(.capsLock) == .option {
+            return handleKey(event)
+        }
         // ⌘Return commits text editing cleanly without inserting a newline.
         if isTextEditor, editing?.view.hasMarkedText() == false, (event.keyCode == 36 || event.keyCode == 76), flags == .command {
             endEditing()
@@ -2365,8 +2488,8 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         }
     }
 
-    /// ⌘C always copies the rendered capture without closing, matching the toolbar tooltip and macOS screenshot
-    /// muscle memory even when a newly drawn mark is still selected. Use ⌥⌘C (`copyAnnotations:`) to copy marks.
+    /// ⌘C always copies the rendered capture, without closing unless Settings say so, matching the toolbar tooltip and
+    /// macOS screenshot muscle memory even when a newly drawn mark is still selected. Use ⌥⌘C (`copyAnnotations:`) to copy marks.
     @objc public func copy(_ sender: Any?) {
         onCopy?()
     }
@@ -2545,8 +2668,7 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         case #selector(chooseKeyedColor(_:)):
             return editing == nil && keyedColors.indices.contains(menuItem.tag)
         case #selector(makeSmaller(_:)), #selector(makeLarger(_:)):
-            return editing == nil && (!session.selection.isEmpty || session.tool != .select) && session.sizeApplies
-                && !StyleCapsule.sizes(for: session.currentKind).isEmpty
+            return sizeSteps != nil
         default:
             return true
         }
@@ -2555,19 +2677,17 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
     // MARK: Text
 
     func beginEditing(_ id: Annotation.ID, isNew: Bool) {
-        guard let item = session.document.item(id), case .text = item.shape else { return }
+        guard let item = session.document.item(id), case .text(let block) = item.shape else { return }
         if !isNew { session.beginLiveChange() }
         session.select([id])
         let view = MarkTextView(frame: .zero)
         view.delegate = self
         let editing = TextEditing(id: id, isNew: isNew, view: view)
-        if item.isTurned, case .text(let block) = item.shape {
+        if item.isTurned {
             editing.turnedCorner = Annotation.turn(block.origin, about: item.pivot(scale: session.document.scale), by: item.angle)
         }
         self.editing = editing
-        if case .text(let block) = item.shape {
-            view.string = block.string
-        }
+        view.string = block.string
         editing.undo.removeAllActions()
         styleTextView(for: item)
         addSubview(view)
@@ -2810,14 +2930,12 @@ public final class AnnotationCanvasView: NSView, NSTextViewDelegate, NSMenuItemV
         selectionLayer.increasedContrast = contrast
         cropLayer.increasedContrast = contrast
         cropLayer.isDark = dark
-        if let editing, let item = session.document.item(editing.id) {
-            styleTextView(for: item)
-        }
+        refreshEditingStyle()
     }
 
     func updateAccessibility() {
         let count = session.document.items.count
-        let suggestions = showsRedactionSuggestions ? session.openRedactionSuggestions.count : 0
+        let suggestions = self.suggestions.count
         // One count to a string, so each takes its language's plural: the marks in the label, the suggestions as its
         // value, which VoiceOver reads after it.
         setAccessibilityLabel(String(localized: "Capture, \(count) marks", bundle: .module))

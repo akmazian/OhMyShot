@@ -20,6 +20,15 @@ public struct UploadDestination: Codable, Identifiable, Equatable, Sendable {
     public var fileNaming: FileNaming
     public var configuration: Configuration
 
+    // Custom HTTP can select a different folder or account through a query,
+    // header or form value. Keep only an opaque change marker for pending
+    // requests. Neither the values nor this session's marker enter defaults.
+    var requestRevision: UUID?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, fileNaming, configuration
+    }
+
     public enum Configuration: Codable, Equatable, Sendable {
         case s3(S3Settings)
         case webDAV(WebDAVSettings)
@@ -36,6 +45,13 @@ public struct UploadDestination: Codable, Identifiable, Equatable, Sendable {
         self.name = name
         self.fileNaming = fileNaming
         self.configuration = configuration
+    }
+
+    /// A storage identity is enough to delete an existing object. A new upload must also
+    /// keep the selected folder, access policy, link settings and filename policy.
+    public func hasSameUploadSettings(as original: UploadDestination) -> Bool {
+        id == original.id && configuration == original.configuration && fileNaming == original.fileNaming
+            && requestRevision == original.requestRevision
     }
 
     /// The names of this destination's secrets, so they can be written, shown as set, and all removed when
@@ -219,8 +235,7 @@ public struct CustomHTTPSettings: Codable, Equatable, Sendable {
         case patch = "PATCH"
     }
 
-    /// The bodies a file can be sent in. ShareX has three more (none, URL-encoded form, JSON and XML) that
-    /// carry text rather than a file; importing a file that uses one is refused.
+    /// ShareX file uploads support MultipartFormData and Binary. Import rejects other body types.
     public enum BodyType: String, Codable, CaseIterable, Sendable {
         case multipartFormData = "MultipartFormData"
         case binary = "Binary"
@@ -301,6 +316,25 @@ public struct CustomHTTPSettings: Codable, Equatable, Sendable {
         self.thumbnailURLTemplate = thumbnailURLTemplate
         self.errorMessageTemplate = errorMessageTemplate
         self.deletionRequest = deletionRequest
+    }
+}
+
+extension CustomHTTPSettings {
+    static var duplicateNameIssue: String { String(localized: "Two rows have the same name.", bundle: .module) }
+    static var duplicateParameterIssue: String {
+        String(localized: "The upload address has more than one value for the same query parameter.", bundle: .module)
+    }
+
+    static func hasDuplicateHeaders(_ names: some Sequence<String>) -> Bool {
+        var seen = Set<String>()
+        return names.contains { !seen.insert($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).inserted }
+    }
+
+    func validateNames(forDeletion: Bool = false) throws {
+        if Self.hasDuplicateHeaders(headerNames) { throw UploadError.invalidConfiguration(Self.duplicateNameIssue) }
+        if !forDeletion, Set(parameterNames).count != parameterNames.count {
+            throw UploadError.invalidConfiguration(Self.duplicateParameterIssue)
+        }
     }
 }
 

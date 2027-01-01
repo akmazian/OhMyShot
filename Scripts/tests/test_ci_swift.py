@@ -13,15 +13,30 @@ spec.loader.exec_module(ci)
 
 class SwiftSuiteChecks(unittest.TestCase):
     def report(self, suites, status=''):
-        cases = [f'<testcase classname="OMSCoreTests.{suite}" name="example()">{status}</testcase>'
-                 for suite in suites]
+        names = (suite if '.' in suite else f'OMSCoreTests.{suite}' for suite in suites)
+        cases = [f'<testcase classname="{name}" name="example()">{status}</testcase>' for name in names]
         return StringIO('<testsuites><testsuite>' + ''.join(cases) + '</testsuite></testsuites>')
 
     def test_every_configured_suite_must_execute(self):
         counts = ci.verify(self.report(ci.SUITES))
         self.assertEqual(len(counts), len(ci.SUITES))
-        for required in ('ActiveResourcesTests', 'DisplayLayoutTests', 'CardCloseScheduleTests'):
+        for required in ('ActiveResourcesTests', 'DisplayLayoutTests', 'CardCloseScheduleTests',
+                         'CaptionSettingsTests', 'CaptureLoupeSizeSettingTests', 'OMSRecordingTests.CaptionPausesTests',
+                         'OMSCaptureTests.ScreenshotRequestTests'):
             self.assertGreater(counts[required], 0)
+
+    def test_live_checks_require_the_live_module_and_every_selected_suite(self):
+        report = self.report(ci.LIVE_SUITES).getvalue().replace('OMSCoreTests.', 'OMSLiveTests.')
+        counts = ci.verify(StringIO(report), ci.LIVE_SUITES, 'OMSLiveTests')
+        self.assertEqual(set(counts), set(ci.LIVE_SUITES))
+        for required in ('LiveInputConcurrencyTests', 'LiveMuteBoundaryTests', 'LivePublisherLifecycleTests',
+                         'LivePublisherTests', 'RTMPMediaRecoveryTests', 'RTMPCreditTests', 'RTMPSessionTests'):
+            self.assertGreater(counts[required], 0)
+        with self.assertRaises(ValueError):
+            ci.verify(StringIO(report), ci.LIVE_SUITES)
+        with patch.object(ci, 'run_package') as run:
+            ci.run(True)
+        self.assertEqual([c.args[0] for c in run.call_args_list], ['OhMyShotKit', 'OhMyShotLive'])
 
     def test_zero_cases_missing_or_unexpected_suite_fails(self):
         for suites in [(), ci.SUITES[1:], (*ci.SUITES, 'OtherTests')]:

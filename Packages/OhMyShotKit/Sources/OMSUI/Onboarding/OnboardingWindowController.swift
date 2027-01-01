@@ -47,11 +47,19 @@ public final class OnboardingWindowController: NSWindowController, NSWindowDeleg
     public var onClose: (() -> Void)?
     public var onDismiss: (() -> Void)?
     private var continuing = false
+    private var dismissed = false
     private var windowLease: ActiveResources.Lease?
     let model: OnboardingModel
 
     public var currentStep: Step { model.step }
     public var isTour: Bool { model.mode == .tour }
+
+    /// The guide may be visible while another app has keyboard focus.
+    /// A retained controller or a pending close alone must not turn an ordinary shot into practice.
+    public var acceptsPracticeShortcut: Bool {
+        guard let window, !dismissed, !continuing, !NSApp.isHidden else { return false }
+        return model.acceptsPracticeShortcut(visible: window.isVisible && !window.isMiniaturized && window.isOnActiveSpace)
+    }
 
     public init(
         permissions: PermissionCenter,
@@ -124,6 +132,7 @@ public final class OnboardingWindowController: NSWindowController, NSWindowDeleg
     public func windowDidBecomeKey(_ notification: Notification) { model.refresh() }
 
     public func windowWillClose(_ notification: Notification) {
+        dismissed = true
         if !continuing { onDismiss?() }
         windowLease?.end()
         windowLease = nil
@@ -159,10 +168,24 @@ final class OnboardingModel {
         return main + clashes.filter { $0.takenByMacOS && !main.contains($0.shortcut) }.map(\.shortcut)
     }
     var index: Int { Step.allCases.firstIndex(of: step) ?? 0 }
-    /// The top of the status menu as it is, with the current keys: what the welcome page shows under the icon.
+
+    func assignment(for shortcut: CaptureShortcut) -> AssignedShortcut? {
+        shortcuts.first { $0.shortcut == shortcut }?.assignment
+    }
+
+    func acceptsPracticeShortcut(visible: Bool) -> Bool {
+        visible && mode == .tour && step == .capture
+    }
+
+    var practiceShortcut: AssignedShortcut? {
+        guard !clashes.contains(where: { $0.shortcut == .captureArea && $0.takenByMacOS }) else { return nil }
+        return assignment(for: .captureArea)
+    }
+
+    /// The launcher's first tiles, including modifier gestures.
     var menuEntries: [MenuBarPreview.Entry] {
         [CaptureShortcut.captureArea, .captureWindow, .captureFullscreen].map { shortcut in
-            MenuBarPreview.Entry(title: shortcut.title, keys: shortcuts.first { $0.shortcut == shortcut }?.keys)
+            MenuBarPreview.Entry(title: shortcut.title, keys: assignment(for: shortcut)?.displayString)
         }
     }
 
@@ -402,7 +425,7 @@ private struct OnboardingView: View {
                     "If macOS asks, choose Quit & Reopen. The guide continues where you left off.",
                 ])
                 .padding(.bottom, 16)
-                if model.hasAsked {
+                if model.hasAsked && model.askedInThisSession {
                     aside("Already turned it on?", action: "Relaunch OhMyShot", perform: relaunch)
                         .padding(.bottom, 12)
                 }
@@ -449,8 +472,8 @@ private struct OnboardingView: View {
                             .foregroundStyle(.orange)
                             .lineLimit(1)
                     }
-                    if let binding = model.shortcuts.first(where: { $0.shortcut == shortcut }) {
-                        KeyCaps(keys: binding.keys).opacity(taken ? 0.55 : 1)
+                    if let assignment = model.assignment(for: shortcut) {
+                        KeyCaps(shortcut: assignment).opacity(taken ? 0.55 : 1)
                     } else {
                         Text("Not set", bundle: .module).foregroundStyle(.secondary)
                     }
@@ -471,12 +494,15 @@ private struct OnboardingView: View {
             heading("Take your first screenshot", message: "Drag over any part of the screen, then let go. Press Esc to cancel.")
                 .padding(.bottom, 20)
             footnote(practiceFootnote)
+                .padding(.bottom, 6)
+            footnote("This practice screenshot won’t upload automatically.")
                 .padding(.bottom, 16)
-            if let keys = model.shortcuts.first(where: { $0.shortcut == .captureArea })?.keys,
-               !model.clashes.contains(where: { $0.shortcut == .captureArea && $0.takenByMacOS }) {
+            if let shortcut = model.practiceShortcut {
                 HStack(spacing: 8) {
-                    Text("Or from any app:", bundle: .module).font(.callout).foregroundStyle(.secondary)
-                    KeyCaps(keys: keys)
+                    Text("With this guide visible, press", bundle: .module)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                    KeyCaps(shortcut: shortcut).fixedSize()
                 }
                 .accessibilityElement(children: .combine)
                 .padding(.bottom, 16)
@@ -530,6 +556,9 @@ private struct OnboardingView: View {
             .controlSize(.large)
             .keyboardShortcut(.defaultAction)
             .disabled(model.isRequesting)
+            .accessibilityLabel(model.step == .permission && !model.isGranted && model.hasAsked
+                ? Text(verbatim: Permission.screenRecording.openSettingsLabel)
+                : Text(primaryTitle, bundle: .module))
         }
     }
 
@@ -551,7 +580,7 @@ private struct OnboardingView: View {
             if model.mode == .permissionRecovery { return close() }
             model.next()
         case .shortcuts where model.keysTaken:
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!)
+            SystemScreenshotKeys.openKeyboardSettings()
         case .capture: capture()
         default: model.next()
         }
