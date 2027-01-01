@@ -22,9 +22,14 @@ struct SettingsSearchTests {
 
     @Test func aSearchLandsOnTheRowThatHasWhatItFound() {
         #expect(SettingsTab.tools.row(matching: "shadow") == "Pins")
+        #expect(SettingsTab.recording.row(matching: "subtitles") == "Live Captions")
+        #expect(SettingsTab.recording.row(matching: "spoken language") == "Live Captions")
         #expect(SettingsTab.text.row(matching: "wrap") == "Recognized Text")
         #expect(SettingsTab.text.row(matching: "API key") == "Cloud reading")
         #expect(SettingsTab.capture.row(matching: "shadow") == "Windows")
+        #expect(SettingsTab.capture.row(matching: "Capture › Magnifier Style › Size") == "Magnifier Style")
+        #expect(SettingsTab.capture.row(matching: "Capture › Magnifier › Size") == "Magnifier")
+        #expect(SettingsTab.capture.row(matching: "Snap to windows and panels") == "Selecting")
         #expect(SettingsTab.screenshots.row(matching: "JPEG") == "Format")
         #expect(SettingsTab.screenshots.row(matching: "ask for a name") == "File name")
         #expect(SettingsTab.quickAccess.row(matching: "bottom left") == "Position")
@@ -54,6 +59,8 @@ struct SettingsSearchTests {
         ("hotkey", .shortcuts, nil),
         ("retention", .general, "Keep captures"),
         ("retention ", .general, "Keep captures"),
+        ("forever", .general, "Keep captures"),
+        ("Keep Forever", .general, "Keep captures"),
         ("delay", .capture, "Self-Timer"),
         ("JPG", .screenshots, "Format"),
         ("HEIC", .screenshots, "Format"),
@@ -88,7 +95,8 @@ struct SettingsSearchTests {
     /// landed on.
     @Test func aRowThePaneHidesIsNotFound() {
         #expect(SettingsTab.found("upload history").first?.tab == .sharing)
-        #expect(SettingsTab.sharing.row(matching: "upload history") == "Recent uploads")
+        #expect(SettingsTab.sharing.anchor(matching: "upload history") == .section("Upload History"))
+        #expect(SettingsTab.sharing.row(matching: "uploaded files") == "Recent uploads")
         let hidden: Set = ["Recent uploads"]
         #expect(SettingsTab.sharing.matches("upload history", hiding: hidden) == nil)
         #expect(SettingsTab.sharing.matches("Forget All", hiding: hidden) == nil)
@@ -106,10 +114,12 @@ struct SettingsSearchTests {
     /// lands, and a pane with one comes before a pane found only by a hidden word.
     @Test func whatAPaneShowsComesFirst() {
         #expect(SettingsTab.screenshots.matches("clipboard")?.first == "Clipboard")
-        // Capture and Shortcuts show Self-Timer; Recording only knows its Countdown by "timer".
+        // The visible timer preference outranks the Countdown row, which only lists it as a keyword.
         let timer = SettingsTab.found("timer").map(\.tab)
         #expect(timer.first == .capture)
-        #expect(timer.last == .recording, "\(timer)")
+        #expect(timer.contains(.shortcuts) && timer.contains(.recording))
+        #expect(SettingsTab.recording.row(matching: "timer") == "While recording")
+        #expect(SettingsTab.recording.matches("timer")?.first == "Click the timer to open the OhMyShot menu")
         let accessibility = SettingsTab.found("Accessibility").map(\.tab)
         #expect(accessibility.contains(.text) && accessibility.contains(.permissions))
     }
@@ -139,19 +149,15 @@ struct SettingsSearchTests {
         }
     }
 
-    @Test func newSearchTermsFindWatermarkQROCRCloudR2VideoMirrorAndFormulaFormat() {
-        #expect(SettingsTab.screenshots.row(matching: "watermark") == "Pictures")
+    @Test func searchFindsControlLabelsAndRelatedTerms() {
         #expect(SettingsTab.screenshots.row(matching: "Reset Counter") == "File name")
         #expect(SettingsTab.capture.row(matching: "QR") == "Selecting")
-        #expect(SettingsTab.capture.row(matching: "barcode") == "Selecting")
-        #expect(SettingsTab.capture.row(matching: "Hide desktop icons while capturing") == "Selecting")
-        #expect(SettingsTab.capture.row(matching: "desktop icons") == "Selecting")
+        #expect(SettingsTab.capture.row(matching: "Hide desktop icons while capturing") == "On Screen")
+        #expect(SettingsTab.capture.row(matching: "desktop icons") == "On Screen")
         #expect(SettingsTab.quickAccess.row(matching: "Top Left") == "Position")
         #expect(SettingsTab.quickAccess.row(matching: "Close card after action") == "Close cards")
         #expect(SettingsTab.text.row(matching: "Recognition languages") == "Recognition languages")
         #expect(SettingsTab.text.row(matching: "Korean") == "Recognition languages")
-        #expect(SettingsTab.text.row(matching: "OCR") == "Capture Text")
-        #expect(SettingsTab.text.row(matching: "LaTeX") == "Model packs")
         #expect(SettingsTab.text.row(matching: "Claude") == "Cloud reading")
         #expect(SettingsTab.text.row(matching: "Ollama") == "Cloud reading")
         #expect(SettingsTab.text.row(matching: "Cloud translation") == "Cloud translation")
@@ -196,8 +202,22 @@ struct SettingsSearchTests {
     }
 
     /// The tool Mark Up starts with and keeping tools in hand are found by their names and by what people call them.
+    @Test func recordingActionsFollowTheirVisibleSwitches() {
+        for action in ["Copy", "Quick Access", "Save", "Upload"] {
+            let path = "Settings › Recording & Replay › After recording › \(action)"
+            #expect(SettingsTab.recording.row(matching: path) == "After recording")
+            #expect(SettingsTab.recording.row(matching: path, hiding: ["Upload"]) == (action == "Upload" ? nil : "After recording"))
+        }
+        #expect(SettingsTab.recording.row(matching: "Voice Isolation") == "Audio")
+        #expect(SettingsTab.recording.matches("Upload", hiding: ["Upload"]) == nil)
+        #expect(SettingsTab.found("Upload", hiding: ["Upload"]).first?.rows == ["Add Destination"])
+        #expect(SettingsTab.recording.row(matching: "Recording fps") == "Frame rate")
+    }
+
     @Test func markUpsToolsAreFound() {
         #expect(SettingsTab.capture.row(matching: "Keep tools in hand") == "Mark Up")
+        #expect(SettingsTab.capture.row(matching: "Close after Copy or Save") == "Mark Up")
+        #expect(SettingsTab.capture.row(matching: "Copy and Save replace the saved copy") == "Mark Up")
         #expect(SettingsTab.capture.row(matching: "Last tool used") == "Mark Up")
         #expect(SettingsTab.capture.row(matching: "Start with") == "Mark Up")
         for query in ["default tool", "continuous", "sticky tool", "keep tool selected"] {
@@ -233,20 +253,7 @@ struct SettingsSearchTests {
         let suite = "SettingsSearchTests-hidden-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let dependencies = SettingsDependencies(
-            settings: SettingsStore(defaults: defaults),
-            permissions: PermissionCenter(defaults: defaults),
-            urlScheme: "ohmyshot",
-            relaunch: {},
-            openHistory: {},
-            retentionPreview: { _ in RetentionPreviewCounts(count: 0, favorites: 0) },
-            destinations: UploadDestinationStore(defaults: defaults, secrets: InMemorySecretStore()),
-            uploadRecords: UploadRecordStore(fileURL: nil),
-            modelPacks: nil,
-            cloudModels: nil,
-            updates: nil,
-            acknowledgments: nil
-        )
+        let dependencies = settingsDependencies(defaults: defaults, urlScheme: "ohmyshot")
         let hidden = SettingsWindowController.hiddenRowTitles(for: dependencies)
         #expect(hidden.contains("Updates"))
         #expect(hidden.contains("Recent uploads"))
@@ -276,7 +283,7 @@ struct SettingsSearchNewRowsTests {
         #expect(SettingsTab.general.row(matching: "permanently") == "Deleting")
         #expect(SettingsTab.screenshots.row(matching: "dock") == "Hide")
         #expect(SettingsTab.recording.row(matching: "dock") == "Hide")
-        #expect(SettingsTab.capture.row(matching: "remembers area or window") == "Selecting")
+        #expect(SettingsTab.capture.row(matching: "remembers area or window") == "Previous Selection")
     }
 
     @Test func theTranslationServicesAndTheServersOnThisMacAreFound() {

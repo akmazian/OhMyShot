@@ -42,7 +42,7 @@ public nonisolated struct AppTextReading: Sendable, Equatable {
     public var asked = 0
     /// Lines over a password field (or an element that couldn't say what it is), left alone.
     public var secure = 0
-    /// Points asked: one question to an app each, and up to four more for a line of a text view.
+    /// Points sampled, including those with no candidate apps. Each can involve several Accessibility queries.
     public var points = 0
     public var outOfTime = false
     public var duration: Duration = .zero
@@ -57,9 +57,9 @@ public nonisolated struct AppTextReading: Sendable, Equatable {
 /// for the element at that point: of a text view or field, the line of text at the point; of anything else, its
 /// text (a label's value, a button's title). Password fields are passed over. OhMyShot's own windows (the overlay, the
 /// highlight, the Recognized Text window) are never asked: an app is asked about its own windows, wherever others lie.
-/// Each question waits a tenth of a second at most, an app that doesn't answer in time isn't asked again, and the
-/// whole reading stops at its budget: Capture Text then copies Vision's reading alone. Apps that don't share their
-/// text unless told to turn their accessibility on (Chrome, Electron apps) say nothing, and are left as they are.
+/// The budget limits when a query may start. Each has a 100 ms timeout, and an app that times out isn't asked again.
+/// Capture Text combines completed lines with Vision's reading even when the budget runs out. Apps that need their
+/// accessibility turned on to share text (Chrome, Electron apps) say nothing and are left as they are.
 public nonisolated enum AppText {
     /// Whether OhMyShot may ask other apps for their text: Accessibility is on for it in System Settings.
     public static var isAllowed: Bool { AXIsProcessTrusted() }
@@ -178,8 +178,7 @@ nonisolated protocol AppTextSource {
     func name(of app: pid_t) -> String
 }
 
-/// Accessibility itself. Nothing is asked past the reading's deadline, so a point whose app answers slowly costs no more
-/// than the time left.
+/// Accessibility itself. A query started before the deadline can finish after it.
 nonisolated final class SystemAppText: AppTextSource {
     private struct Window {
         let pid: pid_t
@@ -192,17 +191,22 @@ nonisolated final class SystemAppText: AppTextSource {
     /// The longest text taken from an element without lines (past it, most likely a whole document).
     static let longest = 8000
 
-    /// On screen, front to back, other than OhMyShot's.
-    private let windows: [Window]
+    /// On screen, front to back, other than OhMyShot's; listed when first asked for, which reading parts never does.
+    private lazy var windows: [Window] = Self.windows(excluding: own)
+    private let own: pid_t
     private let deadline: ContinuousClock.Instant
     private var applications: [pid_t: AXUIElement] = [:]
     /// Apps that didn't answer a question in time, or aren't apps (the window server's windows).
     private var mute: Set<pid_t> = []
 
     init(excluding own: pid_t, until deadline: ContinuousClock.Instant) {
+        self.own = own
         self.deadline = deadline
+    }
+
+    private static func windows(excluding own: pid_t) -> [Window] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        windows = list.compactMap { info in
+        return list.compactMap { info in
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != own,
                   (info[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0.01,
                   let bounds = info[kCGWindowBounds as String] as? [String: CGFloat]
@@ -268,9 +272,14 @@ nonisolated final class SystemAppText: AppTextSource {
     }
 
     func text(of element: AXUIElement) -> String? {
-        if let count = attribute(kAXNumberOfCharactersAttribute, of: element) as? Int, count > Self.longest { return nil }
-        if let value = attribute(kAXValueAttribute, of: element) as? String, !value.isEmpty, value.count <= Self.longest { return value }
-        if let title = string(kAXTitleAttribute, of: element), !title.isEmpty { return title }
+        Self.text { attribute($0, of: element) }
+    }
+
+    static func text(reading attribute: (String) -> AnyObject?) -> String? {
+        if let count = attribute(kAXNumberOfCharactersAttribute) as? Int, count > longest { return nil }
+        for name in [kAXValueAttribute, kAXTitleAttribute] {
+            if let text = attribute(name) as? String, !text.isEmpty, text.count <= longest { return text }
+        }
         return nil
     }
 
@@ -322,10 +331,6 @@ nonisolated final class SystemAppText: AppTextSource {
         if AXUIElementGetPid(element, &pid) == .success { mute.insert(pid) }
     }
 
-    private func string(_ name: String, of element: AXUIElement) -> String? {
-        attribute(name, of: element) as? String
-    }
-
     private func parameterized(_ name: String, _ parameter: AnyObject, of element: AXUIElement) -> AnyObject? {
         guard asking(element) else { return nil }
         var value: AnyObject?
@@ -363,14 +368,13 @@ nonisolated public struct WindowElement: Equatable, Sendable {
 }
 
 /// The parts of a window under a point, read through Accessibility for window mode's scroll wheel, which goes into
-/// them and back out. Asked only when the wheel turns, never as the pointer moves: an app takes up to a tenth of a
-/// second to answer each question, which the pointer cannot wait for. Apps that share nothing unless told to turn
-/// their accessibility on (Chrome, Electron) give no parts, and are left as they are.
+/// them and back out, and for areas that snap to parts. Read off the main thread. Apps such as Chrome and
+/// Electron can expose just the window. Leave their accessibility settings alone in both modes.
 nonisolated enum ElementChain {
     /// The parts of window `window` (its frame in AppKit's global space) of app `pid` under `point` (AppKit's global
     /// space), smallest first, up to and not including the window itself: each one's frame cut to the window, without
-    /// those smaller than 8 × 8 points, outside the window, or the same as the part inside them. Empty without the
-    /// Accessibility permission, or when the app does not answer within `budget`.
+    /// those smaller than 8 × 8 points, outside the window, or the same as the part inside them. Empty without
+    /// Accessibility permission. When the budget runs out, the parts already found are kept.
     static func elements(at point: CGPoint, window: CGRect, pid: pid_t, layout: DisplayLayout, budget: Duration = .milliseconds(150)) -> [WindowElement] {
         guard AppText.isAllowed else { return [] }
         let deadline = ContinuousClock.now + budget

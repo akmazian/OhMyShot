@@ -2,6 +2,122 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2027-01-01
+
+### Copies enregistrées et sélection des fenêtres
+
+- **Retrouvez la copie enregistrée.** Dans « Historique des captures », « Afficher dans le Finder » sélectionne l’image ou la vidéo exportée si elle est toujours dans le dossier de destination et correspond à la version actuelle. Sinon, le Finder affiche le fichier de l’historique.
+- **Repérez le dossier de destination.** Si le fichier est enregistré mais que l’historique ne peut pas mémoriser son emplacement, OhMyShot vous indique dans quel dossier le trouver.
+- **Sélectionnez les fenêtres avec précision.** Sous macOS 27, la surbrillance et le contour épousent les angles droits ou arrondis des fenêtres lorsque le système fournit cette information.
+- **Moins de requêtes au début d’une capture.** OhMyShot interroge chaque app une seule fois par liste de fenêtres, même si ses fenêtres sont réparties sur plusieurs écrans.
+
+## [0.15.0] - 2026-12-31
+
+### Sous-titres en direct et commandes d’enregistrement
+
+- **Suivez les sous-titres en direct.** Dans Réglages › Enregistrement et replay, activez « Sous-titres en direct ». Choisissez le micro ou l’audio de l’ordinateur et la langue parlée. Une fois les langues téléchargées, votre Mac peut aussi traduire en temps réel.
+- **Choisissez l’apparence et le format de sortie.** Faites glisser les sous-titres pour les déplacer ou tirez sur un coin pour les redimensionner. Réglez la police, la taille du texte, le fond et l’opacité. Affichez-les uniquement à l’écran, incrustez-les dans la vidéo ou enregistrez un fichier SRT séparé.
+- **Poursuivez un enregistrement.** Dans Accès rapide, faites un clic droit sur la vignette d’un fichier MOV ou MP4 et choisissez « Continuer l’enregistrement… ». OhMyShot réunit les deux prises dans un nouveau MP4, conserve l’original et désactive l’envoi automatique pour la vidéo assemblée.
+- **Ouvrez le menu sans interrompre l’enregistrement.** Cliquez sur le minuteur en maintenant la touche Option enfoncée pour ouvrir le menu OhMyShot. Un clic droit affiche les commandes d’enregistrement. Vous pouvez aussi choisir d’ouvrir le menu d’un simple clic.
+- **Agrandissez un bord avec la touche Z.** Maintenez Z enfoncée pendant la sélection d’une zone à capturer. Relâchez la touche, même sur un autre écran, pour revenir à la vue habituelle. Réglez la loupe et les lignes de repère dans « Mode de capture ».
+- **Sélectionnez une fenêtre avec la barre d’espace.** Dans « Capturer une zone », appuyez sur Espace avant de faire glisser le pointeur pour choisir une fenêtre. Maintenez Maj et Espace enfoncées pour déplacer la zone en surbrillance avec le pointeur.
+- **Gardez le réticule en vue.** Lorsque la loupe est à côté du pointeur, macOS déplace le réticule pendant le chargement de la capture.
+- **Masquez les icônes du bureau pour plusieurs captures.** OhMyShot peut réutiliser le fond d’écran déjà préparé pour la capture suivante.
+
+## [0.14.1] - 2026-12-30
+
+### Cartes sur mesure et enregistrement simplifié
+
+- **Disposez les boutons d’Accès rapide.** Dans Réglages › Accès rapide › Personnaliser les boutons…, placez les outils sur l’aperçu de la carte, réglez leur taille et leur contraste et choisissez l’action d’un clic sur l’image.
+- **Rouvrez plusieurs cartes.** Utilisez « Rouvrir les éléments récemment fermés » plusieurs fois pour retrouver les cartes dans l’ordre inverse de leur fermeture. Chaque réouverture relance le compte à rebours de fermeture automatique de toute la pile.
+- **Enregistrez et copiez en une fois.** Dans Mode de capture › Annoter, vous pouvez attribuer ces deux actions au raccourci de copie et à la commande Enregistrer. Si le fichier précédent a été modifié ou déplacé, ou si son format est différent, une nouvelle copie est créée.
+- **Conservez l’échelle des images importées.** La copie, l’enregistrement, le glisser-déposer et le partage respectent l’échelle de l’image modifiée. L’ajout d’une étiquette dans le Finder ne fait plus apparaître la carte comme non enregistrée.
+- **Commencez la sélection sans attendre.** Si vous masquez les icônes du bureau pendant la capture, la sélection commence à l’endroit où vous avez appuyé, même si les icônes sont encore visibles.
+- **Parcourez les nouveautés en un coup d’œil.** Dépliez les notes avant le téléchargement et suivez sa progression dans la même fenêtre. Après la mise à jour, ouvrez Nouveautés › Historique des versions pour consulter les changements précédents hors ligne.
+
+## [0.14.0] - 2026-12-29
+
+### Des captures plus rapides et un partage plus sûr
+
+- **Lancez une capture depuis la barre des menus.** Par défaut, huit cartes de capture surmontent deux colonnes d’outils. Cliquez sur une commande pour l’exécuter ou sur le bouton de raccourci pour changer les touches. La liste compacte reste disponible.
+- **Retrouvez une capture si la copie échoue.** Lorsque l’historique et l’accès rapide sont désactivés, un avis discret propose « Copier à nouveau » et « Enregistrer sous… ». L’image reste en mémoire et le contenu plus récent du presse-papiers est préservé. « Copier sans historique » ne conserve aucune copie de secours.
+- **Vérifiez le masquage.** La suggestion reste visible tant que les masques ne couvrent pas toute la zone détectée. « Exporter l’image » crée l’image finale. « Enregistrer le projet » conserve les annotations modifiables.
+- **Choisissez ce que vous partagez.** Les captures d’essai et les enregistrements interrompus ne sont pas téléversés automatiquement. Si vous changez de destination pendant la préparation d’une capture, vous pouvez la vérifier puis choisir à nouveau « Téléverser ».
+- **Arrêtez l’enregistrement au bon moment.** Les images et les sons reçus en retard respectent le moment où vous avez arrêté l’enregistrement, sauvegardé le replay ou coupé le micro. Si vous enregistrez un replay instantané sur plusieurs écrans, tous les clips se terminent au même instant.
+- **Gardez vos repères.** La traduction en direct reste en pause quand vous changez de source. Dans Studio, vous pouvez scinder un clip pendant un fondu enchaîné à l’emplacement de la tête de lecture.
+
+## [0.13.4] - 2026-12-28
+
+### Des réglages plus faciles à trouver et des mises à jour plus simples
+
+- **Trouvez le bon réglage.** Les 12 pages de la barre latérale sont réparties en quatre groupes. « Mode de capture » regroupe les options de sélection et « Sortie des captures » les formats et les actions après la capture.
+- **Accédez directement à un résultat.** Appuyez sur ⌘F et choisissez un réglage ou une section pour l’afficher en surbrillance. Sur les pages longues, « Aller à la section » permet de retrouver la qualité vidéo, le replay instantané ou un groupe de raccourcis.
+- **Téléchargez en un clic.** Le bouton de mise à jour pouvait rester sans effet ou entraîner une deuxième demande de confirmation. Désormais, un rappel discret indique la version et la taille du téléchargement. Cliquez sur « Télécharger » pour suivre ou annuler le transfert dans la même fenêtre.
+- **Choisissez quand relancer l’app.** Une fois la mise à jour prête, choisissez « Installer et relancer » ou « Installer à la fermeture ». La relance est suspendue pendant une capture, un enregistrement, une diffusion en direct ou une modification. Elle ne se déclenche pas à la fin de votre travail.
+
+**Depuis une ancienne version**, si le rappel se ferme sans lancer le téléchargement, sélectionnez à nouveau la version proposée dans le menu OhMyShot de la barre des menus.
+
+## [0.13.3] - 2026-12-28
+
+### Production en direct et outils de capture plus réactifs
+
+- **Repérez la scène de chaque sortie.** L’Aperçu et le Programme ont chacun leur repère. Des indicateurs distincts signalent l’enregistrement, la caméra virtuelle et la diffusion. Les niveaux audio restent lisibles pendant le mixage.
+- **Réduisez la charge du processeur.** Les moniteurs réutilisent la dernière image tant qu’elle reste identique. Réduire la fenêtre suspend leur affichage et laisse fonctionner l’enregistrement, la diffusion et la caméra virtuelle.
+- **Changez de scène en toute confiance.** Après un fondu enchaîné, le démarrage d’une sortie attend que le Programme affiche entièrement la nouvelle scène. Les réglages de position, de recadrage et d’opacité sont visibles immédiatement et enregistrés dès que vous relâchez le curseur.
+- **Suivez le direct dans la barre des menus.** Production en direct indique l’état de la diffusion dès sa préparation. Une touche utilisée pour arrêter une diffusion ne peut plus interrompre la suivante par erreur.
+- **Parcourez les grands historiques plus facilement.** Le menu vérifie plus vite si une capture est disponible. Annoter la dernière capture recherche le fichier en arrière-plan. La sélection est aussi plus fluide après filtrage.
+
+## [0.13.2] - 2026-12-28
+
+### Production en direct
+
+- **Arrêt et mise en sourdine.** Arrêter la diffusion annule immédiatement les reconnexions en attente. Les échantillons captés en sourdine restent inaudibles, même s’ils arrivent en retard. Vous pouvez annuler le lancement sans interrompre l’enregistrement.
+- **Reprise après une coupure.** L’encodeur demande une nouvelle image clé dès la reconnexion. La perte d’une image ne coupe plus le son. La connexion reste ouverte si le serveur continue à recevoir les données sans répondre aux requêtes de présence.
+- **Vérifiez la diffusion avant de commencer.** Choisissez **Tester l’encodeur** pour un essai local avec des médias de synthèse. Vérifiez le programme, les entrées audio et les sources manquantes. La clé enregistrée est remplacée seulement après acceptation de la diffusion par le serveur.
+- **Changez de serveur sans interrompre l’enregistrement.** Choisissez **Modifier le serveur…** entre deux diffusions. La barre des menus permet d’arrêter séparément la diffusion et l’enregistrement. Les **Statistiques de diffusion** indiquent les blocages vidéo, les pertes audio et les reconnexions.
+- Meilleure fidélité des couleurs et lecture améliorée des scènes 4K détaillées. Des tampons séparés pour l’enregistrement et la diffusion préservent la fluidité du programme. Pour les scènes 4K exigeantes, essayez l’encodage matériel.
+
+## [0.13.1] - 2026-12-28
+
+### Caméra virtuelle et captures d’écran
+
+- **La version signée inclut OhMyShot Camera.** Choisissez **Production en direct… → Caméra virtuelle… → Installer la caméra…** et autorisez l’extension dans Réglages Système. Passez une scène à l’antenne, démarrez la caméra virtuelle, puis sélectionnez **OhMyShot Camera** dans votre application de visioconférence. Choisissez le micro séparément. [Installation et suppression](https://github.com/MMFoundation/OhMyShot/blob/v0.13.1/Docs/virtual-camera.md)
+- Les captures manuelles conservent la fenêtre de production et sa boîte de dialogue de caméra. Les réglages du serveur et de la clé de diffusion restent masqués. Les enregistrements, les relectures instantanées et les captures automatisées excluent toujours la fenêtre de production.
+- Le sélecteur affiche les fenêtres d’OhMyShot même si l’écran reste animé. Pour capturer le panneau de la barre des menus, utilisez un raccourci de capture pendant qu’il est ouvert.
+
+## [0.13.0] - 2026-12-28
+
+### Production en direct en avant-première
+
+- Ouvrez **Production en direct…** dans la barre des menus pour combiner fenêtres, écrans, caméras et images. Préparez la scène suivante dans **Aperçu**, puis passez-la dans **Programme** avec **Coupe** ou **Fondu enchaîné**.
+- Réglez séparément le gain, la balance et la sourdine du microphone et du son de l’ordinateur. Chaque entrée dispose d’une porte de bruit, d’un compresseur et d’un égaliseur.
+- Enregistrez des profils de sortie. Lancez et arrêtez séparément l’enregistrement local et la diffusion RTMP ou RTMPS. Une confirmation est demandée avant la diffusion. Vous pouvez enregistrer la clé de diffusion dans le trousseau.
+
+Faites d’abord un essai en enregistrement local. La caméra virtuelle nécessite une version facultative signée séparément. [Configuration et tests](https://github.com/MMFoundation/OhMyShot/blob/v0.13.0/Docs/recording-roadmap.md)
+
+### Captures, historique et annotations
+
+- **Commencez à tracer la zone immédiatement.** L’outil *Capturer une zone* prend en compte le glissement même s’il débute pendant le gel de l’écran.
+- **Aligner sur les fenêtres et les panneaux.** Activez cette option dans *Sélection*. Faites défiler pour choisir la cible. Maintenez Maj, Option ou Commande pour ajuster les bords, ou la barre d’espace pour déplacer la sélection.
+- **Fermez une carte d’Accès rapide** en la faisant glisser rapidement vers le bord de l’écran où elle se trouve. Glissez vers l’intérieur ou vers un autre écran pour déplacer le fichier. Les enregistrements en attente de récupération restent disponibles.
+- **Conservez vos captures sans limite de durée.** Choisissez *Indéfiniment* dans *Conserver les captures*. Le réglage par défaut reste une semaine. **Sauvegardez votre historique avant de revenir à une version antérieure.** Les versions 0.12.2 et antérieures interprètent ce choix comme une semaine et risquent de supprimer les captures plus anciennes.
+- **Fermez l’éditeur avec Échap** après avoir annulé l’opération en cours. Même avec *Fermer après la copie ou l’enregistrement*, la fenêtre reste ouverte en cas d’annulation, d’échec ou de modification ultérieure.
+- **Flèches sans espace à la jonction.** Le trait rejoint la pointe même sur les flèches courtes et épaisses ou longues et courbes.
+- **Exportation Studio.** Les intervalles entre les images sont plus réguliers lors de l’exportation à 60 i/s d’un enregistrement à 30 i/s.
+
+Le programme d’installation et les mises à jour automatiques sont destinés aux Mac avec puce Apple.
+
+## [0.12.2] - 2026-12-27
+
+### Corrections des annotations, de la récupération et du partage
+
+- **Annotez les images épinglées.** Correction d’un plantage qui pouvait survenir en choisissant *Annoter* dans le menu d’une image épinglée.
+- **Fermez l’éditeur après l’enregistrement.** Si vous fermez l’éditeur pendant la sauvegarde d’un fichier, il attend la fin de l’opération. En cas d’annulation ou d’échec, la fenêtre reste ouverte.
+- **Récupérez vos enregistrements au démarrage.** La récupération d’un brouillon ne le renvoie plus en ligne et ne remplace plus le contenu du presse-papiers. Si les réglages d’un enregistrement Studio ont disparu mais que la vidéo de la caméra est intacte, l’app tente de récupérer les deux pistes.
+- **Gardez les masques en place.** Studio corrige le décalage des masques aux raccords, lors des changements de vitesse et sur les vignettes pivotées ou inversées. Un arrêt sur image conserve la même image à l’export, même à une cadence plus faible.
+- **Envoyez la version choisie.** Le remplacement d’une vidéo pendant son envoi ne change plus le fichier transmis. Si la destination par défaut est illisible, les envois automatiques restent suspendus jusqu’à ce que vous en choisissiez une dans *Réglages › Partage*.
+- **Conservez vos modifications.** Si une nouvelle tentative de reconnaissance dans le cloud échoue, les tableaux modifiés restent intacts. La reconnaissance des tableaux conserve aussi le signe inférieur dans les expressions comme `x < 5`.
+
 ## [0.12.1] - 2026-12-23
 
 ### Améliorations des captures et de l’enregistrement audio

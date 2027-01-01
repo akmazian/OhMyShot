@@ -39,9 +39,20 @@ public struct HistoryActions {
     public var compareScreenshots: (([HistoryItem]) -> Void)?
     /// Asks where to save, then writes the screenshots as one PDF, a page each, in the order given.
     public var exportPDF: ([HistoryItem], NSWindow?) -> Void = { _, _ in }
-    /// Moves the capture's file to the Trash, or erases it with Settings › General › Deleting; its record, marks, and
-    /// text leave the history with it.
+    /// Moves the capture to the Trash. This is also the fallback when permanent deletion isn't available.
     public var moveToTrash: (HistoryItem) throws -> Void
+    /// Erases the capture only when the original command specified permanent deletion.
+    public var deleteImmediately: ((HistoryItem) throws -> Void)?
+    /// Real History stores revalidate the exact file under their mutation lock.
+    public var removeChecked: ((HistoryItem, _ immediately: Bool, RegularFileStamp) throws -> Void)?
+
+    func removal(immediately: Bool, expectedPrimary: RegularFileStamp?) -> (HistoryItem) throws -> Void {
+        guard let removeChecked else { return immediately ? deleteImmediately ?? moveToTrash : moveToTrash }
+        return { item in
+            guard let expectedPrimary else { throw CocoaError(.fileReadNoSuchFile) }
+            try removeChecked(item, immediately, expectedPrimary)
+        }
+    }
     public var isBeingEdited: (HistoryItem) -> Bool = { _ in false }
     /// The file to hand to another app when a capture is dragged out or shared: the capture's own, or a copy in the format
     /// Settings choose; nil when that copy could not be made, which the app says, and then nothing goes. Left out, the
@@ -52,6 +63,7 @@ public struct HistoryActions {
     public var filesToHandOver: (([HistoryItem]) async -> [URL]?)?
     /// Uploading, for a person who set up a destination. Left as it is, the window offers none of it.
     public var sharing = Sharing()
+    public var undo: CaptureUndoController?
 
     public struct Sharing {
         /// What the menu offers; read each time a menu opens, so a destination added or removed shows at once.
@@ -61,6 +73,8 @@ public struct HistoryActions {
         /// Whether the capture is being uploaded now.
         public var isUploading: (HistoryItem) -> Bool = { _ in false }
         public var uploadCenter: UploadCenter?
+        public var current: ((HistoryItem) -> CardUpload?)?
+        public var canRetry: ((HistoryItem) -> Bool)?
         public var retry: ((HistoryItem) -> Void)?
         public var cancel: (HistoryItem) -> Void = { _ in }
         /// Whether an earlier upload of the capture left a link that still works.
@@ -171,9 +185,7 @@ public final class HistoryWindowController: NSWindowController, NSWindowDelegate
     #if DEBUG
     /// Prints the selected screenshot as File › Print… does, for scripted checks, which cannot make the window key.
     public func debugPrintSelection() -> Bool {
-        guard let item = model.focusedItem, item.kind == .screenshot else { return false }
-        model.print(item)
-        return true
+        model.printSelection()
     }
     #endif
 
@@ -201,23 +213,20 @@ public final class HistoryWindowController: NSWindowController, NSWindowDelegate
     /// Picks up the text just read in a capture, for searching it.
     public func textRead(_ id: UUID) {
         model.loadText(of: [id])
+        // A one-item pass can complete before observation delivers the nonzero reading count.
+        if model.reading == 0, (textReader?.reading ?? 0) == 0 {
+            model.recomputeDiskUsage()
+            model.refreshFailedIndexingCount()
+        }
     }
 
     /// While captures are being read, the floating indexing bar shows progress, and checks for failures when a pass ends.
     private func showReading() {
         guard readingShown == nil, let textReader else { return }
         readingShown = Task { [weak self] in
-            var wasReading = false
             for await count in observeValues({ textReader.reading }) {
                 guard let self else { break }
-                self.model.reading = count
-                if count > 0 {
-                    wasReading = true
-                    self.model.failedIndexingCount = 0
-                } else if wasReading {
-                    wasReading = false
-                    self.model.refreshFailedIndexingCount()
-                }
+                self.model.updateReading(count)
             }
         }
     }
@@ -238,7 +247,6 @@ public final class HistoryWindowController: NSWindowController, NSWindowDelegate
         model.query = query
     }
 
-    /// Chooses All, Screenshots, or Recordings in the Show filter by name.
     public func previewFilter(_ name: String) {
         if let filter = HistoryModel.Filter(rawValue: name) { model.filter = filter }
     }

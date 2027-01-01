@@ -2,6 +2,7 @@ import AppKit
 import OMSCore
 
 protocol OverlayViewDelegate: AnyObject {
+    var allInOneMode: AllInOneChoice? { get }
     /// A press in area mode, at a point in global space: a selection begins. The selection is the
     /// controller's, shared by every display, since a drag may carry it onto another one.
     func overlayView(_ view: OverlayView, didPressAt point: CGPoint)
@@ -13,6 +14,12 @@ protocol OverlayViewDelegate: AnyObject {
     func overlayView(_ view: OverlayView, didReleaseWith modifiers: NSEvent.ModifierFlags)
     /// Shift or Option changed; the key view hears it, wherever the drag is.
     func overlayView(_ view: OverlayView, didChangeModifiers modifiers: NSEvent.ModifierFlags)
+    /// Shift is held or not, as the last key or move of the pointer said.
+    func overlayView(_ view: OverlayView, didSeeShiftHeld held: Bool)
+    /// Command went down or up: the guide lines may come and go with it, on whichever display the pointer is over.
+    func overlayView(_ view: OverlayView, didSeeCommandHeld held: Bool)
+    /// Z went down or up: its magnifier comes and goes on every display.
+    func overlayView(_ view: OverlayView, didHoldMagnifier held: Bool)
     /// The pointer moved, wherever it is: the key panel hears every move, even over another display.
     func overlayView(_ view: OverlayView, didMovePointerTo point: CGPoint)
     /// Space went down: it moves a selection being dragged, or else switches modes.
@@ -22,7 +29,7 @@ protocol OverlayViewDelegate: AnyObject {
     func overlayViewDidRequestDisplayCapture(_ view: OverlayView)
     func overlayView(_ view: OverlayView, didSelect rect: CGRect, modifiers: NSEvent.ModifierFlags)
     /// A part of a window chosen with the scroll wheel, in global points.
-    func overlayView(_ view: OverlayView, didSelectElement rect: CGRect, modifiers: NSEvent.ModifierFlags)
+    func overlayView(_ view: OverlayView, didSelectElement rect: CGRect, in target: WindowTarget, modifiers: NSEvent.ModifierFlags)
     func overlayView(_ view: OverlayView, didSelectWindow target: WindowTarget, modifiers: NSEvent.ModifierFlags)
     func overlayView(_ view: OverlayView, didSelectWindows targets: [WindowTarget], modifiers: NSEvent.ModifierFlags)
     /// Multi-window selection changed on one display; the controller mirrors it across all displays.
@@ -79,12 +86,13 @@ protocol OverlayViewDelegate: AnyObject {
 }
 
 extension OverlayViewDelegate {
+    var allInOneMode: AllInOneChoice? { nil }
     func overlayView(_ view: OverlayView, didAnchorKeyboardAt point: CGPoint) {}
     func minimumKeyboardAreaSide(for view: OverlayView) -> CGFloat { 0 }
     func overlayViewDidRequestDisplayCapture(_ view: OverlayView) {
         overlayView(view, didSelect: view.display.frame, modifiers: [])
     }
-    func overlayView(_ view: OverlayView, didSelectElement rect: CGRect, modifiers: NSEvent.ModifierFlags) {
+    func overlayView(_ view: OverlayView, didSelectElement rect: CGRect, in target: WindowTarget, modifiers: NSEvent.ModifierFlags) {
         overlayView(view, didSelect: rect, modifiers: modifiers)
     }
     func overlayView(_ view: OverlayView, didSelectWindows targets: [WindowTarget], modifiers: NSEvent.ModifierFlags) {

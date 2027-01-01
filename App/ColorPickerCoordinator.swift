@@ -13,12 +13,14 @@ final class ColorPickerCoordinator {
     private let overlay: OverlayController
     private let copied = CopiedHUD()
     private let card = ColorCardHUD()
+    private let pasteboard: NSPasteboard
     /// Pins a color; the composition root has the pins.
     var pin: ((ScreenColor) -> Void)?
 
-    init(settings: SettingsStore, overlay: OverlayController) {
+    init(settings: SettingsStore, overlay: OverlayController, pasteboard: NSPasteboard = .general) {
         self.settings = settings
         self.overlay = overlay
+        self.pasteboard = pasteboard
         card.onContrast = { [weak self] in self?.pickContrast() }
         card.onPin = { [weak self] color in self?.pin?(color) }
     }
@@ -39,14 +41,13 @@ final class ColorPickerCoordinator {
     /// - Parameters:
     ///   - keyboard: a key took it, so the card takes the keyboard too.
     ///   - copiesToClipboard: false for scripted checks, which never touch the clipboard.
-    func deliver(_ color: ScreenColor, at point: CGPoint, modifiers: NSEvent.ModifierFlags, keyboard: Bool = false, copiesToClipboard: Bool = true) {
+    func deliver(_ color: ScreenColor, at point: CGPoint, modifiers: NSEvent.ModifierFlags, keyboard: Bool, copiesToClipboard: Bool) {
         if modifiers.contains(.option) {
             card.show(color, near: point, format: settings.colorFormat, fromKeyboard: keyboard)
             return
         }
         let text = color.string(in: settings.colorFormat)
         if copiesToClipboard {
-            let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(text, forType: .string)
         }
@@ -60,27 +61,17 @@ final class ColorPickerCoordinator {
             return
         }
         overlay.colorFormat = settings.colorFormat
-        overlay.begin(mode: .area, purpose: .color) { [weak self] outcome in
-            guard let self else { return }
-            if case .color(let color, _, _, _, _) = outcome {
-                card.showContrast(with: color)
-            } else {
-                card.setPickingContrast(false)
-            }
+        overlay.begin(mode: .area, purpose: .color, options: .init(selectsContrastColor: true)) { [weak self] outcome in
+            self?.finishContrast(outcome)
         }
     }
 
-    #if DEBUG
-    /// The color card for `color`, against `other` when given, behind the desktop picture: its window, for
-    /// a scripted capture. Nothing shows.
-    func debugHiddenCard(_ color: ScreenColor, against other: ScreenColor?) -> NSWindow? {
-        card.show(color, near: NSScreen.main.map { CGPoint(x: $0.visibleFrame.midX, y: $0.visibleFrame.midY) } ?? .zero, format: settings.colorFormat)
-        if let other { card.showContrast(with: other) }
-        return card.debugHide()
+    /// Every selection here belongs to the existing card, including Option-click.
+    func finishContrast(_ outcome: OverlayController.Outcome) {
+        if case .color(let color, _, _, _, _) = outcome {
+            card.showContrast(with: color)
+        } else {
+            card.setPickingContrast(false)
+        }
     }
-
-    func debugDismissCard() {
-        card.dismiss()
-    }
-    #endif
 }

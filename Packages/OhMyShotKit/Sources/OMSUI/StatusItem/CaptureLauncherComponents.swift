@@ -9,7 +9,6 @@ struct LauncherTile: View {
     let entry: StatusItemController.Entry
     let isHighlighted: Bool
     let isRinged: Bool
-    let presses: Int
     let shortcutSession: LauncherShortcutSession
     let hover: (Bool) -> Void
     let perform: (StatusItemController.Entry) -> Void
@@ -30,7 +29,7 @@ struct LauncherTile: View {
                         .multilineTextAlignment(.center).lineLimit(2).minimumScaleFactor(0.85)
                         .frame(height: 28, alignment: .top)
                     // The room the keys' button takes, over the tile.
-                    Color.clear.frame(height: 18)
+                    Color.clear.frame(height: 19)
                 }
                 .padding(.horizontal, 2).padding(.top, 10).padding(.bottom, 7)
                 .frame(maxWidth: .infinity)
@@ -57,17 +56,17 @@ struct LauncherTile: View {
                             onHide: onHide, onCustomize: onCustomize)
         }
         .onHover { hover($0 && isEnabled) }
-        .onChange(of: presses) { if isHighlighted, isEnabled { perform(entry) } }
     }
 }
 
-/// A compact, native macOS single-column menu row used in Compact List mode: symbol, title, and right-aligned
+/// Shared by Compact List and the paired Tools rows in Cards: symbol, title, and right-aligned
 /// inline-editable shortcut capsule (or submenu chevron / checkmark).
 struct CompactLauncherRow: View {
+    var paired = false
     let entry: StatusItemController.Entry
     let isHighlighted: Bool
     let isRinged: Bool
-    let presses: Int
+    let highlight: LauncherHighlight
     let shortcutSession: LauncherShortcutSession
     let hover: (Bool) -> Void
     let perform: (StatusItemController.Entry) -> Void
@@ -92,8 +91,11 @@ struct CompactLauncherRow: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 18)
                     }
-                    Text(verbatim: title).font(.system(size: 12.5))
-                        .lineLimit(1).truncationMode(.tail)
+                    Text(verbatim: title)
+                        .font(.system(size: paired ? 12 : 12.5, weight: paired ? .medium : .regular))
+                        .lineLimit(paired ? nil : 1)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     if entry.children != nil {
                         Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
@@ -106,11 +108,13 @@ struct CompactLauncherRow: View {
                 }
                 .padding(.leading, 7)
                 .padding(.trailing, entry.shortcut == nil ? 8 : 2)
-                .frame(minHeight: 24)
+                .padding(.vertical, paired ? 5 : 0)
+                .frame(minHeight: paired ? 32 : 24)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!isEnabled)
+            .help(title)
             .modifier(LauncherCommandFocus(selected: isRinged, title: title))
             .commandKey(entry.keyEquivalent)
 
@@ -123,18 +127,41 @@ struct CompactLauncherRow: View {
                     openInSettings: { editShortcutInSettings(shortcut) }
                 )
                 .padding(.trailing, 5)
+                .layoutPriority(1)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(CompactRowHighlight(isEnabled: isEnabled, highlighted: isHighlighted, ringed: isRinged))
-        .opacity(isEnabled ? 1 : 0.4)
+        // The command already uses the system disabled appearance. The separate
+        // shortcut button can still be used even when the command cannot run.
         .contextMenu {
             itemContextMenu(shortcut: entry.shortcut, session: shortcutSession, openInSettings: editShortcutInSettings,
                             onHide: onHide, onCustomize: onCustomize)
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(CaptureLauncherView.space)) } action: { frame = $0 }
+        .launcherMenuAnchor(for: entry, frame: $frame, highlight: highlight, selected: isRinged, showMenu: showMenu)
         .onHover { hover($0 && isEnabled) }
-        .onChange(of: presses) { if isHighlighted, isEnabled { press() } }
-        .help(title)
+    }
+}
+
+private extension View {
+    /// Only submenu commands need launcher-relative placement. Ordinary rows can scroll without writing
+    /// a new frame into SwiftUI state for every step of the scroll.
+    @ViewBuilder
+    func launcherMenuAnchor(for entry: StatusItemController.Entry, frame: Binding<CGRect>, highlight: LauncherHighlight,
+                            selected: Bool, showMenu: @escaping (StatusItemController.Entry, CGRect) -> Void) -> some View {
+        if entry.children != nil {
+            let ready = selected && !frame.wrappedValue.isEmpty
+            onGeometryChange(for: CGRect.self) { $0.frame(in: .named(CaptureLauncherView.space)) } action: {
+                frame.wrappedValue = $0
+            }
+            .onChange(of: ready ? highlight.presses : nil, initial: true) { _, sequence in
+                if let sequence, highlight.consumeMenuPress(sequence, for: entry) {
+                    showMenu(entry, frame.wrappedValue)
+                }
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -165,11 +192,16 @@ struct InlineShortcutCapsule: View {
     let session: LauncherShortcutSession
     let compact: Bool
     let openInSettings: () -> Void
+    @State private var hovering = false
+    @FocusState private var focused: Bool
 
     var body: some View {
         let _ = session.revision
         let isRecording = session.editing == shortcut
-        let keys = HotkeyCenter.displayKeys(for: shortcut.name, in: session.defaults)
+        let assigned = session.assignment(for: shortcut)
+        let keys = assigned?.displayString
+        let taken = session.systemConflicts.contains(shortcut)
+        let emphasized = hovering || focused || isRecording
         Button {
             session.toggle(shortcut)
         } label: {
@@ -183,24 +215,31 @@ struct InlineShortcutCapsule: View {
                             .foregroundStyle(.tint)
                     }
                 } else if let keys {
-                    Text(verbatim: keys).foregroundStyle(.secondary)
-                } else if compact {
-                    Text("Set", bundle: .module).foregroundStyle(.tint)
+                    HStack(spacing: 3) {
+                        if taken {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10)).foregroundStyle(.orange)
+                        }
+                        Text(verbatim: keys)
+                    }
                 } else {
                     HStack(spacing: 3) {
+                        Image(systemName: "keyboard").font(.system(size: 11))
                         Image(systemName: "plus").font(.system(size: 8, weight: .bold))
-                        Text("Set Shortcut", bundle: .module)
+                        if !compact { Text("Set", bundle: .module) }
                     }
-                    .foregroundStyle(.tint)
                 }
             }
-            .font(.system(size: 10, weight: .medium))
-            .lineLimit(1).minimumScaleFactor(0.75)
-            .padding(.horizontal, 6)
-            .frame(height: 18)
+            .foregroundStyle(emphasized ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+            .font(.system(size: 10.5, weight: .medium))
+            .lineLimit(1).minimumScaleFactor(0.85)
+            .padding(.horizontal, compact ? 5 : 6)
+            .frame(minWidth: compact ? 30 : 34, minHeight: 19)
             .contentShape(Capsule())
         }
         .buttonStyle(ShortcutButtonStyle(recording: isRecording))
+        .focused($focused)
+        .onHover { hovering = $0 }
         .contextMenu {
             Button { session.begin(shortcut) } label: { Text("Record Shortcut", bundle: .module) }
             if keys != nil {
@@ -208,17 +247,35 @@ struct InlineShortcutCapsule: View {
             }
             Divider()
             Button(action: openInSettings) { Text("Show in Settings…", bundle: .module) }
+            if taken { keyboardSettingsButton(session) }
         }
         .help(isRecording
             ? Text("Press a shortcut for \(title), Delete to clear, or Escape to cancel", bundle: .module)
+            : taken
+            ? Text("Used by macOS. Click to change the shortcut for \(title).", bundle: .module)
             : keys == nil
             ? Text("Click to set a shortcut for \(title)", bundle: .module)
             : Text("Click to change the shortcut for \(title)", bundle: .module))
         .accessibilityLabel(keys == nil
             ? Text("Set a shortcut for \(title)", bundle: .module)
             : Text("Change the shortcut for \(title)", bundle: .module))
-        .accessibilityValue(Text(verbatim: isRecording ? String(localized: "Recording", bundle: .module) : (keys ?? "")))
+        .accessibilityValue(Text(verbatim: Self.spokenValue(assigned, taken: taken, recording: isRecording)))
     }
+
+    static func spokenValue(_ assigned: AssignedShortcut?, taken: Bool, recording: Bool) -> String {
+        if recording { return String(localized: "Recording", bundle: .module) }
+        guard let assigned else { return String(localized: "Not set", bundle: .module) }
+        if let modifier = assigned.doubleTap { return modifier.accessibilityDescription }
+        if taken { return String(localized: "Conflicts with macOS Screenshots (\(assigned.displayString))", bundle: .module) }
+        return assigned.displayString
+    }
+}
+
+private func keyboardSettingsButton(_ session: LauncherShortcutSession) -> some View {
+    Button {
+        session.stop()
+        SystemScreenshotKeys.openKeyboardSettings()
+    } label: { Text("Open Keyboard Settings", bundle: .module) }
 }
 
 /// Shared context menu for tiles and rows: inline shortcut recording, clearing, hiding from menu bar, or customizing.
@@ -232,10 +289,11 @@ private func itemContextMenu(
 ) -> some View {
     if let shortcut {
         Button { session.begin(shortcut) } label: { Text("Record Shortcut", bundle: .module) }
-        if HotkeyCenter.hasShortcut(for: shortcut.name, in: session.defaults) {
+        if session.assignment(for: shortcut) != nil {
             Button { session.clear(shortcut) } label: { Text("Clear Shortcut", bundle: .module) }
         }
         Button { openInSettings(shortcut) } label: { Text("Show in Settings…", bundle: .module) }
+        if session.systemConflicts.contains(shortcut) { keyboardSettingsButton(session) }
         if onHide != nil || onCustomize != nil { Divider() }
     }
     if let onHide {
@@ -306,7 +364,7 @@ struct LauncherRow: View {
     var emphasized = false
     let isHighlighted: Bool
     let isRinged: Bool
-    let presses: Int
+    let highlight: LauncherHighlight
     let hover: (Bool) -> Void
     let perform: (StatusItemController.Entry) -> Void
     let showMenu: (StatusItemController.Entry, CGRect) -> Void
@@ -328,10 +386,27 @@ struct LauncherRow: View {
                         .foregroundStyle(emphasized ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
                         .frame(width: 18)
                 }
-                // A long name in another language takes a second line; a command is never cut short.
-                Text(verbatim: title).font(.system(size: 12)).lineLimit(2)
+                let name = Text(verbatim: title).font(.system(size: 12))
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
+                if let detail = entry.currentDetail?() {
+                    let status = Text(verbatim: detail).font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) {
+                            name.fixedSize()
+                            Spacer(minLength: 10)
+                            status.fixedSize()
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            name
+                            status.fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    name.lineLimit(2)
+                    Spacer(minLength: 4)
+                }
                 if entry.children != nil {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
                 } else if entry.isChecked?() == true {
@@ -354,9 +429,8 @@ struct LauncherRow: View {
                 Button(action: onCustomize) { Text("Customize Menu Bar…", bundle: .module) }
             }
         }
-        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(CaptureLauncherView.space)) } action: { frame = $0 }
+        .launcherMenuAnchor(for: entry, frame: $frame, highlight: highlight, selected: isRinged, showMenu: showMenu)
         .onHover { hover($0 && isEnabled) }
-        .onChange(of: presses) { if isHighlighted, isEnabled { press() } }
         .help(title)
         .commandKey(entry.keyEquivalent)
     }
@@ -373,8 +447,11 @@ struct LauncherCommandFocus: ViewModifier {
             .focused($focused)
             .accessibilityFocused($voiceOverFocused)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .onChange(of: selected, initial: true) { _, selected in
-                guard selected else { return }
+            .onChange(of: selected, initial: true) { wasSelected, selected in
+                guard selected else {
+                    if wasSelected { focused = false }
+                    return
+                }
                 focused = true
                 if voiceOverFocused {
                     VoiceOver.announce(title)

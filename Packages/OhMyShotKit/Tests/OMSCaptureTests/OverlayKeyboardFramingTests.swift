@@ -31,6 +31,39 @@ struct OverlayKeyboardFramingTests {
                                       characters: character, charactersIgnoringModifiers: character, isARepeat: repeating, keyCode: code))
     }
 
+    /// Z let go over another display than it was pressed on puts the lens away on both.
+    @Test func zIsLetGoOnWhicheverDisplayHearsIt() throws {
+        let left = display(), right = display(102, at: 100_800)
+        let controller = try controller(on: [left, right])
+        defer { controller.cancel() }
+        controller.begin(purpose: .screenshot) { _ in }
+        let first = try #require(controller.overlayView(for: left.id)), second = try #require(controller.overlayView(for: right.id))
+        first.keyDown(with: try key(6, "z"))
+        #expect(first.magnifierHeld && second.magnifierHeld)
+        second.keyUp(with: try key(6, "z", type: .keyUp))
+        #expect(!first.magnifierHeld && !second.magnifierHeld)
+        #expect(first.magnifierKey == nil && second.magnifierKey == nil)
+    }
+
+    /// Command brings up its guide lines while an area is framed from the keyboard too.
+    @Test func commandShowsItsGuideLinesWhileFraming() throws {
+        let display = display()
+        let controller = try controller(on: [display])
+        defer { controller.cancel() }
+        controller.captureLoupeStyle = .off
+        controller.captureGuideLines = .whileCommandHeld
+        controller.begin(purpose: .screenshot, options: .init(allInOne: .init())) { _ in }
+        let view = try #require(controller.overlayView(for: display.id))
+        controller.overlayView(view, didMovePointerTo: CGPoint(x: display.frame.midX, y: display.frame.midY))
+        view.keyDown(with: try key(0, "a"))
+        try anchorFirstCorner(in: view)
+        try #require(view.isKeyboardFraming)
+        view.flagsChanged(with: try key(55, "", .command, type: .flagsChanged))
+        #expect(view.debugGuideLines != nil)
+        view.flagsChanged(with: try key(55, type: .flagsChanged))
+        #expect(view.debugGuideLines == nil && view.isKeyboardFraming)
+    }
+
     @Test(arguments: [OverlayController.Purpose.text, .scroll, .screenshot])
     func arrowsPlaceBothCornersAndReturnTakesTheRegion(purpose: OverlayController.Purpose) throws {
         let display = display()
@@ -147,6 +180,8 @@ struct OverlayKeyboardFramingTests {
         defer { controller.cancel() }
         controller.measureUnit = .pixels
         var copies: [String] = []
+        var captures = 0
+        controller.onCaptureMeasurement = { _, _ in captures += 1 }
         controller.onCopyMeasurement = { value, _, _ in copies.append(value) }
         controller.begin(purpose: .measure) { _ in }
         let view = try #require(controller.overlayView(for: display.id))
@@ -157,7 +192,10 @@ struct OverlayKeyboardFramingTests {
         view.keyDown(with: try key(124, "", .shift))
         view.keyDown(with: try key(36, "\r"))
         #expect(view.isDraggingMeasureBox)
+        #expect(view.performKeyEquivalent(with: try key(8, "c", .command)))
         #expect(copies.isEmpty)
+        view.keyDown(with: try key(3, "f"))
+        try #require(captures == 0 && controller.isActive)
         view.keyDown(with: try key(53))
         #expect(!view.isDraggingMeasureBox)
         #expect(controller.isActive)

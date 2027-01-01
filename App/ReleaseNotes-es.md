@@ -2,6 +2,122 @@
 
 ## [Unreleased]
 
+## [0.15.1] - 2027-01-01
+
+### Copias guardadas y selección de ventanas
+
+- **Encuentra la copia guardada.** En «Historial de capturas», «Mostrar en Finder» selecciona la imagen o grabación exportada si sigue en la carpeta de destino y corresponde a la versión actual. En caso contrario, muestra el archivo del historial.
+- **Localiza la carpeta de destino.** Si el archivo se guarda pero el historial no puede registrar su ubicación, OhMyShot te indica en qué carpeta buscarlo.
+- **Selecciona ventanas con más precisión.** En macOS 27, el resaltado y el borde de selección se adaptan a las esquinas rectas o redondeadas cuando el sistema proporciona esa información.
+- **Menos consultas al iniciar una captura.** Al crear la lista de ventanas, OhMyShot consulta cada app una sola vez, aunque tenga ventanas en varias pantallas.
+
+## [0.15.0] - 2026-12-31
+
+### Subtítulos en directo y controles de grabación
+
+- **Lee los subtítulos mientras grabas.** Activa «Subtítulos en directo» en Ajustes › Grabación y repetición. Elige el micrófono o el audio del ordenador y el idioma que se habla. Con los paquetes de idiomas instalados, el Mac también puede traducir en tiempo real.
+- **Decide cómo se ven y se guardan.** Arrastra los subtítulos para moverlos o tira de una esquina para cambiar su tamaño. Ajusta la fuente, el tamaño del texto, el fondo y la opacidad. Puedes verlos solo en pantalla, incluirlos en el vídeo o guardar un archivo SRT.
+- **Continúa una grabación.** Haz clic con el botón derecho en la miniatura de un MOV o MP4 en Acceso rápido y elige «Continuar grabación…». OhMyShot une las dos tomas en un nuevo MP4, conserva el original y no sube el vídeo combinado automáticamente.
+- **Abre el menú sin detener la grabación.** Mantén pulsada Opción y haz clic en el temporizador para abrir el menú de OhMyShot. El botón derecho muestra los controles de grabación. También puedes configurar el menú para abrirlo con un clic normal.
+- **Amplía los bordes con Z.** Mantén pulsada la tecla Z al seleccionar el área de una captura. Al soltarla, incluso en otra pantalla, vuelves a la vista habitual. Puedes ajustar la lupa y las líneas de guía en «Cómo capturar».
+- **Selecciona una ventana con la barra espaciadora.** En «Capturar área», pulsa la barra espaciadora antes de arrastrar para elegir una ventana. Mantén pulsadas Mayúsculas y la barra espaciadora para mover el área resaltada con el puntero.
+- **Mantén la cruz a la vista.** Si la lupa está junto al puntero, macOS mueve la cruz mientras se carga la captura.
+- **Oculta los iconos del escritorio en capturas sucesivas.** OhMyShot puede reutilizar el fondo preparado para la siguiente captura.
+
+## [0.14.1] - 2026-12-30
+
+### Tarjetas a tu gusto y guardado más rápido
+
+- **Organiza los botones de Acceso rápido.** En Ajustes › Acceso rápido › Personalizar botones…, coloca las herramientas sobre la vista previa, ajusta su tamaño y contraste y elige qué ocurre al hacer clic en la imagen.
+- **Recupera varias tarjetas.** Usa «Restaurar lo cerrado recientemente» varias veces para recuperar las tarjetas en orden inverso al cierre. Cada vez se reinicia la cuenta atrás del cierre automático de toda la pila.
+- **Guarda y copia en un solo paso.** En Cómo capturar › Marcar, puedes configurar el atajo de copia y el comando Guardar para que hagan ambas cosas. Si el archivo anterior se ha modificado, ha cambiado de ubicación o tiene otro formato, se guarda una copia nueva.
+- **Conserva la escala de las imágenes importadas.** Al copiar, guardar, arrastrar o compartir se respeta la escala de la imagen editada. Añadir una etiqueta en el Finder ya no hace que la tarjeta aparezca como si estuviera sin guardar.
+- **Empieza a arrastrar sin esperar.** Si ocultas los iconos del escritorio al capturar, la selección empieza donde pulsaste, aunque los iconos aún estén desapareciendo.
+- **Consulta las novedades de un vistazo.** Despliega las notas antes de descargar y sigue el progreso en la misma ventana. Tras actualizar, abre Novedades › Historial de versiones para consultar los cambios anteriores sin conexión.
+
+## [0.14.0] - 2026-12-29
+
+### Captura más rápido y comparte con confianza
+
+- **Accede desde la barra de menús.** El diseño predeterminado muestra ocho tarjetas de captura y, debajo, dos columnas de herramientas. Haz clic en un comando para ejecutarlo o en su botón de atajo para cambiar las teclas. También puedes usar «Lista compacta».
+- **Recupera una captura si falla la copia.** Si has desactivado el historial y el acceso rápido, un aviso discreto te permite elegir «Volver a copiar» o «Guardar como…». La imagen se conserva en memoria y el contenido más reciente del portapapeles queda intacto. «Copiar sin historial» omite esta recuperación.
+- **Comprueba qué falta por ocultar.** La sugerencia sigue visible hasta que las máscaras cubren toda la zona detectada. «Exportar imagen» crea la imagen final. «Guardar proyecto» conserva las anotaciones editables.
+- **Elige qué subir.** Las capturas de práctica y las grabaciones interrumpidas quedan fuera de las subidas automáticas. Si cambias el destino mientras se prepara una captura, puedes revisarla y volver a elegir «Subir».
+- **Detén la grabación en el momento preciso.** Aunque el vídeo o el audio lleguen con retraso, se respeta el momento en que detuviste la grabación, guardaste la repetición o silenciaste el micrófono. Al guardar una repetición instantánea en varias pantallas, todos los clips terminan al mismo tiempo.
+- **Mantén el punto de edición.** La traducción en vivo sigue en pausa al cambiar de fuente. En Studio, al dividir un clip durante un fundido encadenado, el corte se hace en la posición del cabezal de reproducción.
+
+## [0.13.4] - 2026-12-28
+
+### Ajustes más fáciles de encontrar y actualizaciones más sencillas
+
+- **Encuentra el ajuste adecuado.** Las 12 páginas de la barra lateral se organizan en cuatro grupos. En «Cómo capturar» eliges cómo seleccionar el área. En «Salida de capturas» eliges el formato y las acciones posteriores.
+- **Ve directamente a un resultado.** Pulsa ⌘F y elige un ajuste o una sección para verlo resaltado. En las páginas largas, «Ir a la sección» permite acceder a la calidad de vídeo, la repetición instantánea o un grupo de atajos.
+- **Descarga con un clic.** Corregimos un fallo que podía dejar el botón de actualización sin respuesta o pedir confirmación dos veces. A partir de esta versión, un aviso discreto muestra la versión y el tamaño. Pulsa «Descargar» para ver el progreso o cancelar la descarga en la misma ventana.
+- **Decide cuándo reiniciar la app.** Una vez lista la actualización, elige «Instalar y reiniciar» o «Instalar al salir». El reinicio se aplaza mientras capturas, grabas, emites en directo o editas. Al terminar, la app espera tu confirmación.
+
+**Si actualizas desde una versión anterior** y el aviso se cierra sin iniciar la descarga, vuelve a seleccionar la versión disponible en el menú de OhMyShot de la barra de menús.
+
+## [0.13.3] - 2026-12-28
+
+### Producción en directo y capturas más ágiles
+
+- **Identifica la escena de cada salida.** Previsualización y Programa tienen marcadores distintos. La grabación, la cámara virtual y la emisión cuentan con indicadores propios. Los niveles de audio se leen mejor mientras ajustas la mezcla.
+- **Menos uso de CPU al supervisar la imagen.** Si la imagen no cambia, se reutiliza el último fotograma. Al minimizar la ventana, se pausa el dibujo de los monitores y continúan la grabación, la emisión y la cámara virtual.
+- **Cambia de escena con confianza.** Tras un fundido, las salidas solo se pueden iniciar cuando Programa muestra por completo la nueva escena. Los ajustes de posición, recorte y opacidad se ven al instante y se guardan al soltar el regulador.
+- **Controla la emisión desde la barra de menús.** Producción en directo muestra el estado de la emisión desde que empieza a prepararse. La tecla que detiene una emisión ya no puede detener la siguiente por accidente.
+- **Trabaja con historiales grandes.** El menú comprueba más rápido si hay capturas disponibles. Anotar la última captura busca el archivo en segundo plano y la selección de capturas tras aplicar filtros es más ágil.
+
+## [0.13.2] - 2026-12-28
+
+### Producción en directo
+
+- **Detención y silencio más precisos.** Al detener la emisión se cancelan de inmediato las reconexiones pendientes. El audio captado durante el silencio se descarta aunque llegue tarde. Puedes cancelar el inicio de la emisión sin detener la grabación.
+- **Recuperación tras un corte.** Al reconectar, se solicita un nuevo fotograma clave. La pérdida de un fotograma ya no silencia el audio. Se mantiene la conexión con los servidores que siguen recibiendo datos sin responder a los mensajes de comprobación.
+- **Comprueba la emisión antes de empezar.** Usa **Probar codificador** con contenido generado en tu Mac. Revisa Programa, las entradas de audio y las fuentes ausentes. La clave guardada solo se sustituye cuando el servidor acepta la emisión.
+- **Cambia de servidor mientras grabas.** Elige **Editar servidor…** entre emisiones. La barra de menús permite detener la emisión y la grabación por separado. Las **Estadísticas de emisión** muestran bloqueos de vídeo, pérdidas de audio y reconexiones.
+- Mejoran la fidelidad del color y la reproducción de escenas 4K detalladas. La grabación y la emisión usan búferes separados para que Programa responda mejor. Para escenas 4K exigentes, prueba la codificación por hardware.
+
+## [0.13.1] - 2026-12-28
+
+### Cámara virtual y capturas de pantalla
+
+- **La versión firmada incluye OhMyShot Camera.** Abre **Producción en directo… → Cámara virtual… → Instalar cámara…** y autoriza la extensión en Ajustes del Sistema. Pon una escena en Programa, inicia la cámara virtual y elige **OhMyShot Camera** en la aplicación de videollamadas. Selecciona el micrófono por separado. [Instalación y eliminación](https://github.com/MMFoundation/OhMyShot/blob/v0.13.1/Docs/virtual-camera.md)
+- Las capturas manuales conservan la ventana de producción y el diálogo de la cámara. Los ajustes del servidor y de la clave de transmisión siguen ocultos. Las grabaciones, las repeticiones instantáneas y las capturas automáticas siguen excluyendo la ventana de producción.
+- El selector muestra las ventanas de OhMyShot aunque la pantalla no se congele. Para incluir el panel de la barra de menús, pulsa un atajo de captura mientras esté abierto.
+
+## [0.13.0] - 2026-12-28
+
+### Producción en directo en versión preliminar
+
+- Abre **Producción en directo…** desde la barra de menús y combina ventanas, pantallas, cámaras e imágenes. Prepara la escena siguiente en **Previsualización** y pásala a **Programa** con **Corte** o **Fundido**.
+- Ajusta la ganancia y el balance del micrófono y del audio del ordenador, o silencia cada entrada por separado. Cada entrada tiene puerta de ruido, compresor y ecualizador.
+- Guarda perfiles de salida e inicia o detén por separado la grabación local y la emisión por RTMP o RTMPS. La app te pedirá confirmación antes de emitir. Puedes guardar la clave de emisión en el llavero.
+
+Prueba primero una grabación local. La cámara virtual requiere una compilación opcional firmada por separado. [Configuración y pruebas](https://github.com/MMFoundation/OhMyShot/blob/v0.13.0/Docs/recording-roadmap.md)
+
+### Capturas, historial y anotaciones
+
+- **Arrastra de inmediato.** Al usar *Capturar área*, la selección reconoce el arrastre aunque lo inicies mientras se congela la pantalla.
+- **Ajustar a ventanas y paneles.** Activa esta opción en *Selección* y desplázate para cambiar de objetivo. Mantén pulsada Mayúsculas, Opción o Comando para ajustar los bordes, o la barra espaciadora para mover el área.
+- **Descarta tarjetas de Acceso rápido** con un gesto rápido hacia su borde de la pantalla. Arrastra hacia dentro o a otra pantalla para llevarte el archivo. Las grabaciones pendientes de recuperación se conservan.
+- **Conserva las capturas sin límite.** Elige *Siempre* en *Conservar capturas*. El valor predeterminado sigue siendo una semana. **Haz una copia del historial antes de volver a una versión anterior.** La versión 0.12.2 y las anteriores interpretan *Siempre* como una semana y pueden borrar las capturas más antiguas.
+- **Cierra el editor con Escape** tras cancelar la operación en curso. Con *Cerrar tras copiar o guardar*, la ventana sigue abierta si cancelas la operación, si falla o si haces más cambios.
+- **Flechas sin huecos.** La línea se une bien a la punta incluso en flechas cortas y gruesas o largas y curvas.
+- **Exportación en Studio.** Al exportar grabaciones de 30 fps a 60 fps, los intervalos entre fotogramas son más regulares.
+
+El instalador y las actualizaciones automáticas son para Mac con chip de Apple.
+
+## [0.12.2] - 2026-12-27
+
+### Correcciones al anotar, recuperar grabaciones y compartir
+
+- **Anota imágenes fijadas.** Se corrigió un fallo que podía cerrar OhMyShot al elegir *Anotar* en el menú de una imagen fijada.
+- **Cierra el editor después de guardar.** Si cierras el editor mientras se guarda un archivo, espera a que termine. Si cancelas la operación o se produce un error, la ventana queda abierta.
+- **Recupera grabaciones al iniciar la app.** Recuperar un borrador ya no vuelve a subirlo ni sustituye el contenido del portapapeles. Si se pierden los ajustes de una grabación de Studio pero se conserva el vídeo de la cámara, la app intenta recuperar ambas pistas.
+- **Mantén las máscaras en su sitio.** Studio corrige la posición de las máscaras en los cortes, en los clips con cambios de velocidad y en las miniaturas giradas o reflejadas. Al exportar con menos fotogramas por segundo, un fotograma congelado mantiene la misma imagen.
+- **Sube la versión que elegiste.** Si sustituyes la grabación durante una subida, se sigue enviando la versión original. Si la app no puede leer el destino predeterminado, las subidas automáticas se pausan hasta que elijas uno en *Ajustes › Compartir*.
+- **Conserva las tablas editadas.** Si falla un nuevo intento de reconocimiento en la nube, se mantienen tus cambios. El reconocimiento de tablas también conserva el signo de menor que en expresiones como `x < 5`.
+
 ## [0.12.1] - 2026-12-23
 
 ### Mejoras en las capturas y la grabación de audio

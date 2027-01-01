@@ -35,6 +35,9 @@ public struct UploadRecord: Codable, Identifiable, Equatable, Sendable {
     /// The capture the file came from, while it is in the history; nil for a file uploaded from elsewhere.
     public var captureID: UUID?
     public let sourceVersion: UploadSourceVersion?
+    /// A Finder edit can replace the primary without touching its History
+    /// metadata. Old records without this field keep their revision check.
+    public let sourceFile: RegularFileStamp?
     public var date: Date
     /// The name the file was uploaded under.
     public var fileName: String
@@ -61,11 +64,12 @@ public struct UploadRecord: Codable, Identifiable, Equatable, Sendable {
         fileName: String,
         destination: UploadDestination,
         result: UploadResult,
-        sourceVersion: UploadSourceVersion? = nil
+        sourceVersion: UploadSourceVersion? = nil, sourceFile: RegularFileStamp? = nil
     ) {
         self.id = id
         self.captureID = captureID
         self.sourceVersion = sourceVersion
+        self.sourceFile = sourceFile
         self.date = date
         self.fileName = fileName
         destinationID = destination.id
@@ -142,17 +146,42 @@ extension DeletionCredential: CustomStringConvertible {
 public final class UploadRecordStore {
     public private(set) var records: [UploadRecord]
     @ObservationIgnored public var sourceVersion: @MainActor (UUID) -> UploadSourceVersion = { _ in .untracked }
+    @ObservationIgnored public var sourceFile: @MainActor (UUID) -> RegularFileStamp? = { _ in nil }
     private var sourceChanges = 0
 
     @ObservationIgnored private let fileURL: URL?
+    private enum LoadState {
+        case ready
+        case preserve(Data)
+        case retryRead
+    }
+    @ObservationIgnored private var loadState: LoadState = .ready
     /// The most records kept; older ones are dropped as new ones arrive.
     public static let limit = 300
 
     /// - Parameter fileURL: nil keeps records in memory only, for tests.
     public init(fileURL: URL?) {
         self.fileURL = fileURL
-        records = fileURL.flatMap { try? Data(contentsOf: $0) }.flatMap { try? JSONDecoder.records.decode([UploadRecord].self, from: $0) } ?? []
-        records.sort { $0.date > $1.date }
+        records = []
+        load()
+    }
+
+    private func load() {
+        guard let fileURL else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let list = UploadList<UploadRecord>(data, decoder: .records)
+            loadState = list.needsBackup ? .preserve(data) : .ready
+            // A transient read failure can leave newer uploads waiting in memory.
+            let pending = Set(records.map(\.id))
+            records += list.items.filter { !pending.contains($0.id) }
+            records.sort { $0.date > $1.date }
+        } catch CocoaError.fileReadNoSuchFile {
+            loadState = .ready
+        } catch {
+            loadState = .retryRead
+            Log.upload.error("Reading the upload records failed: \(Log.kind(of: error), privacy: .public)")
+        }
     }
 
     /// The standard location: Application Support, under this build's bundle identifier, beside the history.
@@ -161,6 +190,7 @@ public final class UploadRecordStore {
     }
 
     public func add(_ record: UploadRecord) {
+        if case .retryRead = loadState { load() }
         records.removeAll { $0.id == record.id }
         records.insert(record, at: 0)
         // Newest first by when the upload happened, whatever order they are added in.
@@ -188,6 +218,7 @@ public final class UploadRecordStore {
         _ = sourceChanges
         guard let id = record.captureID else { return record.sourceVersion == .untracked }
         return sourceVersion(id).matches(record.sourceVersion)
+            && (record.sourceFile == nil || record.sourceFile == sourceFile(id))
     }
 
     /// The link of the newest unexpired upload of this version. An expired or forgotten link
@@ -196,7 +227,11 @@ public final class UploadRecordStore {
         _ = sourceChanges
         guard records.contains(where: { $0.captureID == captureID }) else { return nil }
         let current = sourceVersion(captureID)
-        return records.first { $0.captureID == captureID && current.matches($0.sourceVersion) && !$0.isExpired(at: now) }?.link
+        let file = sourceFile(captureID)
+        return records.first {
+            $0.captureID == captureID && current.matches($0.sourceVersion)
+                && ($0.sourceFile == nil || $0.sourceFile == file) && !$0.isExpired(at: now)
+        }?.link
     }
 
     /// The newest upload of the capture that can be removed from its storage.
@@ -229,8 +264,14 @@ public final class UploadRecordStore {
 
     private func save() {
         guard let fileURL else { return }
+        if case .retryRead = loadState { return }
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if case .preserve(let original) = loadState {
+                let backup = fileURL.deletingPathExtension().appendingPathExtension("recovery-\(UUID()).json")
+                try original.write(to: backup, options: .withoutOverwriting)
+                loadState = .ready
+            }
             try JSONEncoder.records.encode(records).write(to: fileURL, options: .atomic)
         } catch {
             Log.upload.error("Saving the upload records failed: \(Log.kind(of: error), privacy: .public), \(error.localizedDescription, privacy: .private)")

@@ -15,6 +15,7 @@
 #                                         workflow's preflight runs them on Linux. Builds nothing.
 #        Scripts/release.sh --build-only  only the build a release makes, and the notices' check, as CI builds main:
 #                                         no distribution signing, notarization or publication.
+#        Add --first-release only when there is no published feed yet and its URL returns HTTP 404.
 #
 # The build is a Release build for Apple silicon that compiles through Xcode's compilation cache in
 # build/CompilationCache.noindex, which CI keeps from one build of main to the next and hands to the release workflow:
@@ -33,6 +34,7 @@
 #   NOTARY_KEY         an App Store Connect API key (the .p8 file) for notarytool, instead of the keychain profile,
 #   NOTARY_KEY_ID      with its key ID,
 #   NOTARY_ISSUER      and its issuer ID (none for an individual key)
+#   CAMERA_HOST_PROFILE  Developer ID .provisionprofile authorizing System Extension installation
 #   SPARKLE_KEY_FILE   the Sparkle private key as generate_keys -x exports it, instead of the keychain account
 set -eu
 # Match the physical source paths used by the Release C++ file overlay.
@@ -47,12 +49,14 @@ DRY_RUN=0
 PUBLISH=0
 CHECK=0
 BUILD_ONLY=0
+FIRST_RELEASE=0
 for arg in "$@"; do
   case $arg in
     --dry-run) DRY_RUN=1 ;;
     --publish) PUBLISH=1 ;;
     --check) CHECK=1 ;;
     --build-only) BUILD_ONLY=1 ;;
+    --first-release) FIRST_RELEASE=1 ;;
     *) fail "unknown option $arg" ;;
   esac
 done
@@ -70,6 +74,7 @@ NOTARY_KEY=${NOTARY_KEY:-}
 NOTARY_KEY_ID=${NOTARY_KEY_ID:-}
 NOTARY_ISSUER=${NOTARY_ISSUER:-}
 SPARKLE_KEY_FILE=${SPARKLE_KEY_FILE:-}
+CAMERA_HOST_PROFILE=${CAMERA_HOST_PROFILE:-}
 
 # The signing identities, from SIGNING_KEYCHAIN alone when it's set: on a Mac that also has the certificate in the
 # login keychain, codesign would otherwise find it twice.
@@ -92,7 +97,21 @@ notarytool() {
 VERSION=$(sed -n 's/^MARKETING_VERSION = //p' Config/Base.xcconfig)
 BUILD=$(sed -n 's/^CURRENT_PROJECT_VERSION = //p' Config/Base.xcconfig)
 TAG="v$VERSION"
-[ -n "$VERSION" ] && [ -n "$BUILD" ] || fail "no MARKETING_VERSION or CURRENT_PROJECT_VERSION in Config/Base.xcconfig"
+printf '%s\n' "$VERSION" | LC_ALL=C awk 'NR != 1 || !/^[0-9]+\.[0-9]+\.[0-9]+$/ { exit 1 }' \
+  || fail "MARKETING_VERSION must have three numeric components"
+case "$BUILD" in ''|0*|*[!0-9]*) fail "CURRENT_PROJECT_VERSION must be a positive integer without leading zeros" ;; esac
+
+release_notes() {
+  awk -v head="## [$1]" '
+    /^## / {
+      if (found) exit
+      found = index($0, head) == 1 && (length($0) == length(head) || substr($0, length(head)+1, 1) ~ /[[:space:]]/)
+      next
+    }
+    found && !/^\[[^]]*\]: http/ { print }
+    END { if (!found) exit 1 }
+  ' CHANGELOG.md
+}
 
 if [ $BUILD_ONLY = 1 ]; then
   OUT=build/release/build-only
@@ -104,12 +123,18 @@ fi
 
 # What has to be in place before anything is built. First what any machine can check, which is all --check does (the
 # release workflow's preflight, on Linux), so that a release that can't be made stops before a Mac is involved.
-FEED_COPY=$(mktemp)
-trap 'rm -f "$FEED_COPY"' EXIT
-SECTION=$VERSION
+PREFLIGHT=$(mktemp -d)
+trap 'rm -rf "$PREFLIGHT"' EXIT
+FEED_COPY="$PREFLIGHT/appcast.xml"
+NOTES_COPY="$PREFLIGHT/notes.md"
 if [ $BUILD_ONLY = 0 ]; then
   if [ $DRY_RUN = 0 ]; then
-    [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "commit or stash the changes first"
+    changes=$(git status --porcelain --untracked-files=no) || fail "could not check the working tree"
+    [ -z "$changes" ] || fail "commit or stash the changes first"
+    untracked=$(git ls-files --others --exclude-standard -- App Config Extensions Helpers Packages Scripts Tools/dmg) \
+      || fail "could not check for untracked build inputs"
+    [ -z "$untracked" ] || fail "commit or remove untracked build inputs before releasing
+$untracked"
     if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && [ "$(git rev-parse "$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
       fail "the tag $TAG is on another commit: raise MARKETING_VERSION"
     fi
@@ -118,21 +143,37 @@ if [ $BUILD_ONLY = 0 ]; then
     gh api "repos/$REPO" --silent || fail "--publish needs gh to reach $REPO (signed in, or GH_TOKEN)"
     if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then fail "$TAG is released already"; fi
   fi
-  if ! grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+  if ! release_notes "$VERSION" > "$NOTES_COPY"; then
     [ $DRY_RUN = 1 ] || fail "CHANGELOG.md has no \"## [$VERSION]\" section for the release notes"
-    SECTION=Unreleased
+    release_notes Unreleased > "$NOTES_COPY" || fail "CHANGELOG.md has no Unreleased section for the dry run"
     echo "CHANGELOG.md has no \"## [$VERSION]\" section yet: the dry run's notes are Unreleased's."
   fi
-  # The feed so far, so the new appcast keeps the versions before it; the first release has none. Its build number
-  # has to be below this one, or Sparkle would offer nothing.
-  if curl -fsSL "$FEED" -o "$FEED_COPY" 2>/dev/null; then
-    LAST_BUILD=$(sed -n 's:.*<sparkle\:version>\([0-9]*\)</sparkle\:version>.*:\1:p' "$FEED_COPY" | sort -n | tail -1)
-    if [ -n "$LAST_BUILD" ] && [ "$BUILD" -le "$LAST_BUILD" ]; then
-      fail "CURRENT_PROJECT_VERSION is $BUILD, but the feed already has build $LAST_BUILD: raise it"
-    fi
-  else
+  # A failed lookup must never replace the release history with a one-item feed.
+  http=$(curl -sSL --retry 3 --connect-timeout 10 --max-time 60 --retry-max-time 120 \
+    -w '%{http_code}' -o "$FEED_COPY" "$FEED") || fail "could not retrieve the existing appcast"
+  if [ "$http" = 404 ] && [ $FIRST_RELEASE = 1 ]; then
     : > "$FEED_COPY"
-    echo "No feed at $FEED yet: the appcast starts with this version."
+    echo "Starting the first appcast."
+  else
+    [ "$http" = 200 ] || fail "appcast retrieval returned HTTP $http"
+    python3 -I - "$FEED_COPY" "$BUILD" <<'PY'
+import re
+import sys
+from xml.etree import ElementTree
+
+try:
+    rss = ElementTree.parse(sys.argv[1]).getroot()
+except (OSError, ElementTree.ParseError) as error:
+    sys.exit(f"release: unreadable appcast ({error})")
+items = rss.findall("./channel/item") if rss.tag == "rss" else []
+tag = "{http://www.andymatuschak.org/xml-namespaces/sparkle}version"
+versions = [(item.findtext(tag) or "").strip() for item in items]
+if not versions or any(not re.fullmatch("[0-9]+", value) for value in versions):
+    sys.exit("release: missing or malformed build numbers in the existing appcast")
+highest = max(map(int, versions))
+if int(sys.argv[2]) <= highest:
+    sys.exit(f"release: CURRENT_PROJECT_VERSION must exceed build {highest} in the existing appcast")
+PY
   fi
 fi
 if [ $CHECK = 1 ]; then
@@ -144,6 +185,7 @@ fi
 if [ $BUILD_ONLY = 0 ] && [ $DRY_RUN = 0 ]; then
   IDENTITY=$(identity "Developer ID Application")
   [ -n "$IDENTITY" ] || fail "no Developer ID Application certificate in ${SIGNING_KEYCHAIN:-the keychain}"
+  [ -s "$CAMERA_HOST_PROFILE" ] || fail "CAMERA_HOST_PROFILE must point to the Developer ID profile for the virtual camera host"
   TIMESTAMP=--timestamp
   if [ -n "$NOTARY_KEY" ]; then
     [ -f "$NOTARY_KEY" ] && [ -n "$NOTARY_KEY_ID" ] || fail "NOTARY_KEY needs the .p8 file and NOTARY_KEY_ID"
@@ -159,7 +201,7 @@ if [ $DRY_RUN = 1 ]; then
   [ -n "$IDENTITY" ] || fail "no Apple Development identity for the dry run"
   TIMESTAMP=--timestamp=none
 fi
-[ -z "$SPARKLE_KEY_FILE" ] || [ -s "$SPARKLE_KEY_FILE" ] || fail "no Sparkle key in $SPARKLE_KEY_FILE"
+[ $BUILD_ONLY = 1 ] || [ -z "$SPARKLE_KEY_FILE" ] || [ -s "$SPARKLE_KEY_FILE" ] || fail "no Sparkle key in $SPARKLE_KEY_FILE"
 if ! xcodebuild -showComponent MetalToolchain 2>/dev/null | grep -q "Status: installed"; then
   fail "Xcode's Metal Toolchain isn't installed: xcodebuild -downloadComponent MetalToolchain"
 fi
@@ -234,6 +276,7 @@ fi
 # cannot catch an Xcode override that silently ships the old GitHub feed or weakens verification.
 python3 -I Scripts/check-release-updater.py "build/Build/Products/Release/OhMyShot.app" \
   --version "$VERSION" --build "$BUILD" || fail "the built app does not have the required website updater"
+Scripts/build-camera.sh --check Release
 if [ $BUILD_ONLY = 1 ]; then
   python3 -I Scripts/compact-frameworks.py --local-build
   echo "Built build/Build/Products/Release/OhMyShot.app before distribution signing. See $OUT/build.log"
@@ -250,11 +293,16 @@ echo "Signing..."
 mkdir -p "$OUT/entitlements"
 sign() {
   piece=$1
-  plist="$OUT/entitlements/$(printf '%s' "$piece" | shasum | cut -c1-12).plist"
-  codesign -d --entitlements - --xml "$piece" > "$plist" 2>/dev/null || true
-  for key in com.apple.security.get-task-allow com.apple.application-identifier com.apple.developer.team-identifier; do
-    /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" >/dev/null 2>&1 || true
-  done
+  if [ -n "${2:-}" ]; then
+    plist=$2
+    [ -s "$plist" ] && plutil -lint "$plist" >/dev/null || fail "invalid signing entitlements for $piece"
+  else
+    plist="$OUT/entitlements/$(printf '%s' "$piece" | shasum | cut -c1-12).plist"
+    codesign -d --entitlements - --xml "$piece" > "$plist" 2>/dev/null || true
+    for key in com.apple.security.get-task-allow com.apple.application-identifier com.apple.developer.team-identifier; do
+      /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" >/dev/null 2>&1 || true
+    done
+  fi
   if [ -s "$plist" ] && /usr/libexec/PlistBuddy -c "Print" "$plist" 2>/dev/null | grep -q " = "; then
     codesign --force --sign "$IDENTITY" ${SIGNING_KEYCHAIN:+--keychain "$SIGNING_KEYCHAIN"} --options runtime \
       "$TIMESTAMP" --entitlements "$plist" "$piece"
@@ -276,14 +324,23 @@ sign "$APP/Contents/MacOS/ohmyshot-mcp"
 for piece in "$APP"/Contents/PlugIns/*.appex; do
   if [ -e "$piece" ]; then sign "$piece"; fi
 done
-sign "$APP"
+if [ $DRY_RUN = 0 ]; then
+  camera=io.github.fzlzjerry.ohmyshot.camera.systemextension
+  python3 -I Scripts/camera-project.py --stage-release "$APP" \
+    --extension "build/Camera/Check/Build/Products/Release/$camera" --profile "$CAMERA_HOST_PROFILE" \
+    --identity "$IDENTITY" --output "$OUT/entitlements"
+  sign "$APP/Contents/Library/SystemExtensions/$camera" "$OUT/entitlements/CameraExtension.plist"
+  sign "$APP" "$OUT/entitlements/CameraHost.plist"
+  python3 -I Scripts/camera-project.py --verify "$APP" --distribution
+else
+  sign "$APP"
+fi
 
 # Every piece of code in the app: its signer, its hardened runtime, and no debugging entitlement. A release stops at
 # any piece that isn't Developer ID with the runtime; a dry run only lists them.
 echo "Checking signatures..."
 codesign --verify --deep --strict "$APP" || fail "the app's signature doesn't verify"
-BAD=0
-find "$APP" \( -name "*.app" -o -name "*.appex" -o -name "*.xpc" -o -name "*.framework" -o -type f -perm +111 \) -print \
+find "$APP" \( -name "*.app" -o -name "*.appex" -o -name "*.systemextension" -o -name "*.xpc" -o -name "*.framework" -o -type f -perm +111 \) -print \
   | while read -r piece; do
     if [ -f "$piece" ] && ! file "$piece" | grep -q "Mach-O"; then continue; fi
     info=$(codesign -dvv "$piece" 2>&1 || true)
@@ -302,8 +359,7 @@ find "$APP" \( -name "*.app" -o -name "*.appex" -o -name "*.xpc" -o -name "*.fra
       echo "release: $name isn't signed with Developer ID and the hardened runtime" >&2
       exit 1
     fi
-  done || BAD=1
-[ $BAD = 0 ] || exit 1
+  done || exit 1
 
 # Notarizes the file $1, keeping Apple's answer in $OUT/$2.txt, and its reasons in $OUT/$2-log.json when it refuses.
 notarize() {
@@ -322,7 +378,6 @@ notarize() {
   echo "Submitted as $SUBMISSION. Waiting for Apple (minutes as a rule, hours at times)..."
   # Asked once a minute, and again when an asking fails: notarytool's own --wait gives up at the first network error
   # (a TLS one has ended it), though the submission goes on.
-  STATUS=
   WAITED=0
   while :; do
     STATUS=$(notarytool info "$SUBMISSION" 2>/dev/null | sed -n 's/^ *status: //p')
@@ -371,11 +426,7 @@ fi
 
 # The release notes: the version's section of CHANGELOG.md, with the link definitions its references use.
 NOTES="$OUT/archives/OhMyShot-$VERSION.md"
-awk -v head="## [$SECTION]" '
-  index($0, head) == 1 { on = 1; next }
-  on && /^## \[/ { on = 0 }
-  on { print }
-' CHANGELOG.md > "$NOTES"
+cp "$NOTES_COPY" "$NOTES"
 grep '^\[[^]]*\]: http' CHANGELOG.md >> "$NOTES" || true
 cp "$NOTES" "$OUT/release-notes.md"
 

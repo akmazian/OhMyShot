@@ -112,8 +112,7 @@ struct PostCaptureAuditTests {
     @Test func voiceOverOffersTheSameMediaCommandsAsTheCardMenu() throws {
         let folder = try folder()
         defer { try? FileManager.default.removeItem(at: folder) }
-        let event = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        let event = try rightClick()
         for ext in ["mp4", "gif", "png"] {
             let capture = try item(in: folder, ext: ext), card = CaptureCardView(item: capture, size: .small)
             let menu = try #require(card.menu(for: event))
@@ -135,6 +134,31 @@ struct PostCaptureAuditTests {
         cache.setVisible(visible, false)
         cache[UUID()] = thumbnail
         #expect(cache[visible] == nil && cache.byteCount == 3 * cost)
+    }
+
+    @Test func preparationFailureCanBeRetriedBeforeTheTransferExists() throws {
+        let store = HistoryStore(directory: try folder())
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let item = try store.add(data: Data([2]), fileExtension: "png", kind: .screenshot, pixelWidth: 1, pixelHeight: 1, appName: nil)
+        let preferences = UITestPreferences()
+        var callbacks = HistoryActions.inert
+        var retries = 0
+        var canRetry = true
+        let target = UploadTarget(id: UUID(), name: "Work", isDefault: false)
+        callbacks.sharing.menu = { .uploadWithChoice([target]) }
+        callbacks.sharing.current = { _ in .failed(message: "Couldn’t prepare file") }
+        callbacks.sharing.canRetry = { _ in canRetry }
+        callbacks.sharing.retry = { _ in retries += 1 }
+        let model = HistoryModel(store: store, settings: SettingsStore(defaults: try preferences.make()), actions: callbacks)
+        defer { model.release() }
+        let history = HistoryCard(item: item, model: model, isSelected: false)
+        #expect(history.sharingEntries == [.retryUpload, .copyError])
+        history.run(.retryUpload)
+        #expect(retries == 1)
+        canRetry = false
+        #expect(history.sharingEntries == [.uploadTo([target]), .copyError])
+        history.run(.retryUpload)
+        #expect(retries == 1)
     }
 
     @Test func historyRetryUsesTheFailedUploadsDestinationEvenAfterTheDefaultChanges() async throws {
@@ -165,7 +189,7 @@ struct PostCaptureAuditTests {
         card.run(.retryUpload)
         #expect(await waitForEvent(from: reader) == "Work")
         destinations.remove(id: work.id)
-        #expect(card.sharingEntries == [.copyError])
+        #expect(card.sharingEntries == [.uploadCurrentVersion(named: nil), .copyError])
         sink.finish()
     }
 
@@ -243,9 +267,7 @@ struct PostCaptureAuditTests {
             window.copyPin()
             #expect(!texts(layer).contains(label))
             writer.yield(result)
-            let deadline = ContinuousClock.now + .seconds(3)
-            while !texts(layer).contains(label), ContinuousClock.now < deadline { await Task.yield() }
-            #expect(texts(layer).contains(label))
+            try await requireEventually { texts(layer).contains(label) }
         }
     }
 

@@ -26,6 +26,12 @@ struct HistoryView: View {
                 if model.items.isEmpty && model.isReloading {
                     ProgressView { Text("Loading captures…", bundle: .module) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.searchFailed {
+                    placeholder(symbol: "exclamationmark.magnifyingglass",
+                                title: Text("Search couldn’t finish", bundle: .module),
+                                message: String(localized: "Try again or clear the search to see your captures.", bundle: .module)) {
+                        Button { model.retrySearch() } label: { Text("Retry", bundle: .module) }
+                    }
                 } else if model.isUpdatingSearch && model.visibleItems.isEmpty {
                     ProgressView { Text("Updating search results…", bundle: .module) }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -60,8 +66,9 @@ struct HistoryView: View {
         .searchFocused($searchFocused)
         // Return in the search field goes to the first capture found, ready for the grid's keys.
         .onSubmit(of: .search) {
+            let query = model.query
             Task {
-                guard await model.waitForCurrentResults(), searchFocused, let first = model.visibleItems.first else { return }
+                guard query == model.query, await model.waitForCurrentResults(), searchFocused, let first = model.visibleItems.first else { return }
                 model.click(first.id, modifiers: [])
                 gridFocused = true
             }
@@ -71,18 +78,25 @@ struct HistoryView: View {
         // What a search found is said once typing pauses, for VoiceOver.
         .task(id: model.searchResultRevision) {
             try? await Task.sleep(for: .milliseconds(700))
-            guard !Task.isCancelled, !model.isUpdatingSearch, model.isSearching else { return }
+            guard !Task.isCancelled, !model.isUpdatingSearch, !model.searchFailed, model.isSearching else { return }
             let count = model.visibleItems.count
             AccessibilityNotification.Announcement(count == 0
                 ? String(localized: "No Results", bundle: .module)
                 : String(localized: "\(count) captures found", bundle: .module)).post()
         }
         .quickLookPreview($model.previewURL, in: model.previewURL == nil ? [] : model.visiblePreviewURLs)
-        .confirmingTrash($model.trashRequest, immediately: model.deletion.immediately) { items in model.moveToTrash(items) }
-        .alert(Text(verbatim: model.deletion.failed), isPresented: Binding(
+        .confirmingTrash($model.trashRequest) { request in
+            model.confirmRemoval(request)
+        }
+        .alert(Text(verbatim: model.trashFailure?.deletion.failed ?? ""), isPresented: Binding(
             get: { model.trashFailure != nil }, set: { if !$0 { model.trashFailure = nil } }
         )) {} message: {
-            Text(verbatim: model.trashFailure ?? "")
+            Text(verbatim: model.trashFailure?.message ?? "")
+        }
+        .alert(Text("Favorites", bundle: .module), isPresented: Binding(
+            get: { model.favoriteFailure != nil }, set: { if !$0 { model.favoriteFailure = nil } }
+        )) {} message: {
+            Text(verbatim: model.favoriteFailure ?? "")
         }
         .confirmingRetentionChange(model.retention)
     }
@@ -101,9 +115,8 @@ struct HistoryView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var hasFloatingBottomBar: Bool {
-        (!model.visibleItems.isEmpty && (model.isUpdatingSearch || model.isReloading))
-            || model.selectedItems.count > 1
+    private func hasFloatingBottomBar(selected: [HistoryItem], refreshing: Bool) -> Bool {
+        refreshing || selected.count > 1
             || !model.pendingTrashes.isEmpty
             || model.reading > 0
             || model.failedIndexingCount > 0
@@ -112,6 +125,11 @@ struct HistoryView: View {
 
     private var grid: some View {
         ScrollViewReader { proxy in
+            // Share one ordered selection across command validation. Recompute it
+            // on each view update, so new filters and edits take effect immediately.
+            let visible = model.visibleItems
+            let selected = model.selectedItems(in: visible)
+            let pictures = HistoryModel.imageSelection(in: selected)
             ScrollView {
                 // Relative times ("2 minutes ago") are redrawn twice a minute while the window is open.
                 TimelineView(.periodic(from: .now, by: 30)) { _ in
@@ -124,7 +142,8 @@ struct HistoryView: View {
                                 model.clearSelection()
                             }
                         LazyVGrid(columns: columns, spacing: 22) {
-                            ForEach(model.visibleItems) { item in
+                            // Relative date filters may expire between model changes.
+                            ForEach(model.dateFilter == .any ? visible : model.visibleItems) { item in
                                 HistoryCard(
                                     item: item,
                                     model: model,
@@ -153,35 +172,34 @@ struct HistoryView: View {
             .onKeyPress(phases: .down) { press in
                 handle(press) ? .handled : .ignored
             }
-            // ⌘C, ⌘S, ⇧⌘S, ⌘O, ⌘P, ⇧⌘P, ⌘⌫ and ⌘A arrive from the main menu as commands; with nothing selected they are disabled.
-            .onCommand(#selector(NSText.copy(_:)), perform: selectionCommand { model.copy($0) })
-            .onCommand(#selector(NSDocument.save(_:)), perform: selectionCommand { $0.forEach(model.actions.save) })
-            .onCommand(Selector(("saveScreenshotAs:")), perform: model.selectedItems.count == 1 ? { model.focusedItem.map(model.actions.saveAs) } : nil)
+            .onCommand(#selector(NSText.copy(_:)), perform: selectionCommand(selected) { model.copy($0) })
+            .onCommand(#selector(NSDocument.save(_:)), perform: selectionCommand(selected) { $0.forEach(model.actions.save) })
+            .onCommand(Selector(("saveScreenshotAs:")), perform: selected.count == 1 ? { model.focusedItem.map(model.actions.saveAs) } : nil)
             // ⌘O opens in the default app, as on a Quick Access card; File › Open in Editor does what ⌘E does (below).
-            .onCommand(Selector(("openCapture:")), perform: selectionCommand { $0.forEach(model.actions.open) })
-            .onCommand(Selector(("openInEditor:")), perform: selectionCommand { $0.forEach(model.actions.annotate) })
+            .onCommand(Selector(("openCapture:")), perform: selectionCommand(selected) { $0.forEach(model.actions.open) })
+            .onCommand(Selector(("openInEditor:")), perform: selectionCommand(selected) { $0.forEach(model.actions.annotate) })
             // ⌘P prints one selected screenshot, and ⇧⌘P pins it; a recording has nothing to print or pin.
-            .onCommand(Selector(("printCapture:")), perform: model.selectedItems.count == 1 && model.focusedItem?.kind == .screenshot
-                ? { model.focusedItem.map(model.print) } : nil)
-            .onCommand(Selector(("pinToScreen:")), perform: model.selectedItems.count == 1 && model.focusedItem?.kind == .screenshot
-                ? { model.focusedItem.map(model.actions.pin) } : nil)
+            .onCommand(Selector(("printCapture:")), perform: pictures.count == 1 ? { model.printSelection() } : nil)
+            .onCommand(Selector(("pinToScreen:")), perform: pictures.count != 1 ? nil : {
+                model.singleSelectedScreenshot.map(model.actions.pin)
+            })
             // Combine into Collage wants two screenshots or more, Export as PDF one or more; neither takes a recording.
-            .onCommand(Selector(("combineIntoCollage:")), perform: model.collageItems(from: nil).isEmpty ? nil : { model.actions.combine(model.collageItems(from: nil)) })
-            .onCommand(Selector(("exportPDF:")), perform: model.pdfItems(from: nil).isEmpty ? nil : { model.actions.exportPDF(model.pdfItems(from: nil), model.window) })
-            .onCommand(Selector(("moveToTrash:")), perform: selectionCommand { _ in model.trashSelection() })
-            .onCommand(#selector(NSText.selectAll(_:)), perform: model.visibleItems.isEmpty ? nil : { model.selectAll() })
+            .onCommand(Selector(("combineIntoCollage:")), perform: pictures.count < 2 ? nil : { model.actions.combine(model.collageItems(from: nil)) })
+            .onCommand(Selector(("exportPDF:")), perform: pictures.isEmpty ? nil : { model.actions.exportPDF(model.pdfItems(from: nil), model.window) })
+            .onCommand(Selector(("moveToTrash:")), perform: model.canTrashShown ? selectionCommand(selected) { _ in model.trashSelection() } : nil)
+            .onCommand(#selector(NSText.selectAll(_:)), perform: visible.isEmpty ? nil : { model.selectAll() })
             .onChange(of: model.focus) { _, focus in
                 guard let focus else { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo(focus) }
             }
-            .onAppear { gridFocused = true }
+            .onAppear { if !searchFocused { gridFocused = true } }
             // ⌘E does what a double-click does, with a card's key and a pin's: the editor, a recording's window, a
             // GIF's player. Taken here, ahead of the main menu, where ⌘E is Find's; left to the search field while
             // it is typed in.
             .background {
                 Button { model.selectedItems.forEach(model.actions.annotate) } label: { EmptyView() }
                     .keyboardShortcut("e", modifiers: .command)
-                    .disabled(model.selectedItems.isEmpty || searchFocused)
+                    .disabled(selected.isEmpty || searchFocused)
                     .opacity(0)
                     .frame(width: 0, height: 0)
                     .accessibilityHidden(true)
@@ -227,8 +245,7 @@ struct HistoryView: View {
     }
 
     /// A menu command on the selected captures, or nil (a disabled command) when nothing is selected.
-    private func selectionCommand(_ action: @escaping ([HistoryItem]) -> Void) -> (() -> Void)? {
-        let selected = model.selectedItems
+    private func selectionCommand(_ selected: [HistoryItem], _ action: @escaping ([HistoryItem]) -> Void) -> (() -> Void)? {
         guard !selected.isEmpty else { return nil }
         return { action(selected) }
     }
@@ -263,11 +280,12 @@ struct HistoryView: View {
                 }
                 .pickerStyle(.inline)
 
-                if !model.availableApps.isEmpty {
+                let apps = model.availableApps
+                if !apps.isEmpty {
                     Divider()
                     Picker(selection: $model.appFilter) {
                         Text("All Apps", bundle: .module).tag(String?.none)
-                        ForEach(model.availableApps, id: \.self) { app in
+                        ForEach(apps, id: \.self) { app in
                             Text(verbatim: app).tag(Optional(app))
                         }
                     } label: {
@@ -308,7 +326,9 @@ struct HistoryView: View {
             } label: {
                 Text(retentionLabel)
             }
-            .help(Text("How long captures stay in the history. Favorites stay until you take them out, unless History is off.", bundle: .module))
+            .help(model.settings.historyRetention == .forever
+                ? HistoryRetention.foreverNotice
+                : Text("How long captures stay in the history. Favorites stay until you take them out, unless History is off.", bundle: .module))
         }
         ToolbarItem(placement: .primaryAction) {
             // Every capture shown: under the Show filter or a search, only those.
@@ -332,7 +352,7 @@ struct HistoryView: View {
                 : (model.showsEverything
                     ? Text("Move all captures in the history to the Trash", bundle: .module)
                     : Text("Move the captures shown to the Trash", bundle: .module)))
-            .disabled(model.visibleItems.isEmpty)
+            .disabled(!model.canTrashShown)
         }
     }
 
@@ -347,9 +367,11 @@ struct HistoryView: View {
 
     private var retentionLabel: String {
         let retention = model.settings.historyRetention
-        return retention == .never
-            ? String(localized: "History Off", bundle: .module)
-            : String(localized: "Keep for \(retention.title)", bundle: .module)
+        return switch retention {
+        case .never: String(localized: "History Off", bundle: .module)
+        case .forever: String(localized: "Keep Forever", bundle: .module)
+        default: String(localized: "Keep for \(retention.title)", bundle: .module)
+        }
     }
 
     private var emptyState: some View {
@@ -448,11 +470,20 @@ struct HistoryView: View {
     }
 
     private var emptyHint: String {
-        let keep = model.settings.historyRetention == .never
-            ? String(localized: "History is off, so captures are removed when their card closes.", bundle: .module)
-            : String(localized: "Captures stay here for \(model.settings.historyRetention.duration).", bundle: .module)
-        guard let keys = HotkeyCenter.displayKeys(for: CaptureShortcut.captureArea.name) else { return keep }
-        return Sentences.joined(keep, String(localized: "Press \(keys) to capture an area.", bundle: .module))
+        let keep = switch model.settings.historyRetention {
+        case .never: String(localized: "History is off, so captures are removed when their card closes.", bundle: .module)
+        case .forever: String(localized: "Captures stay here until you delete them.", bundle: .module)
+        default: String(localized: "Captures stay here for \(model.settings.historyRetention.duration).", bundle: .module)
+        }
+        let assigned = HotkeyCenter.assignedShortcut(for: CaptureShortcut.captureArea.name)
+        return Sentences.joined(keep, Self.areaHint(for: assigned, hotKeys: SystemScreenshotKeys.readHotKeys()))
+    }
+
+    static func areaHint(for assigned: AssignedShortcut?, hotKeys: [String: Any]?) -> String {
+        if let assigned, assigned.regularShortcut.flatMap({ SystemScreenshotKeys.clash(for: $0, hotKeys: hotKeys) })?.takenByMacOS != true {
+            return String(localized: "Press \(assigned.displayString) to capture an area.", bundle: .module)
+        }
+        return String(localized: "Choose Capture Area from the OhMyShot menu.", bundle: .module)
     }
 
     private var dark: Bool { colorScheme == .dark }
@@ -470,9 +501,10 @@ struct HistoryView: View {
 
     @ViewBuilder private var bottomOverlays: some View {
         let selected = model.selectedItems
-        if hasFloatingBottomBar {
+        let refreshing = (model.isUpdatingSearch || model.isReloading) && !model.visibleItems.isEmpty
+        if hasFloatingBottomBar(selected: selected, refreshing: refreshing) {
             VStack(spacing: 8) {
-                if !model.visibleItems.isEmpty && (model.isUpdatingSearch || model.isReloading) {
+                if refreshing {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
                         if model.isUpdatingSearch { Text("Updating search results…", bundle: .module) }
@@ -488,17 +520,15 @@ struct HistoryView: View {
                     indexingStatusBar
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
                 }
-                if !model.pendingTrashes.isEmpty {
-                    undoTrashToast
+                if let latest = model.pendingTrash {
+                    undoTrashToast(latest: latest)
                         .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
                 }
                 if let feedback = model.copyFeedback {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                        if feedback.kind == .text {
-                            Text("Copied Text", bundle: .module)
-                        } else if feedback.count == 1 {
+                        if feedback.count == 1 {
                             Text("Copied", bundle: .module)
                         } else {
                             Text("Copied \(feedback.count) Captures", bundle: .module)
@@ -506,11 +536,7 @@ struct HistoryView: View {
                     }
                     .font(.callout.weight(.medium))
                     .monospacedDigit()
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-                    .overlay(Capsule().strokeBorder(capsuleStrokeColor, lineWidth: capsuleStrokeWidth))
-                    .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+                    .historyCapsule(stroke: capsuleStrokeColor, width: capsuleStrokeWidth)
                     .allowsHitTesting(false)
                     // VoiceOver already receives an immediate announcement from `HistoryModel.copy`.
                     .accessibilityHidden(true)
@@ -557,34 +583,37 @@ struct HistoryView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-        .overlay(Capsule().strokeBorder(capsuleStrokeColor, lineWidth: capsuleStrokeWidth))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .historyCapsule(stroke: capsuleStrokeColor, width: capsuleStrokeWidth)
         .accessibilityElement(children: model.reading > 0 ? .combine : .contain)
     }
 
-    private var undoTrashToast: some View {
-        let count = model.pendingTrashes.count
-        let deletion = model.deletion
+    private func trashSummary(immediately: Bool, count: Int) -> some View {
+        let deletion = CaptureDeletionWording(immediately: immediately)
         return HStack(spacing: 10) {
             Image(systemName: deletion.symbol)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            if count > 1 {
-                Group {
-                    if deletion.immediately {
-                        Text("Deleted \(count) Captures", bundle: .module)
-                    } else {
-                        Text("Moved \(count) Captures to Trash", bundle: .module)
-                    }
+            Group {
+                if count == 1 {
+                    Text(verbatim: deletion.done)
+                } else if immediately {
+                    Text("Deleted \(count) Captures", bundle: .module)
+                } else {
+                    Text("Moved \(count) Captures to Trash", bundle: .module)
                 }
-                .font(.callout.weight(.medium))
-                .monospacedDigit()
-            } else {
-                Text(verbatim: deletion.done)
-                    .font(.callout.weight(.medium))
+            }
+            .font(.callout.weight(.medium))
+            .monospacedDigit()
+        }
+    }
+
+    private func undoTrashToast(latest: HistoryModel.PendingTrash) -> some View {
+        let count = model.pendingTrashes.count { $0.immediately == latest.immediately }
+        let other = model.pendingTrashes.count - count
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                trashSummary(immediately: latest.immediately, count: count)
+                if other > 0 { trashSummary(immediately: !latest.immediately, count: other) }
             }
             Button {
                 model.undoPendingTrash()
@@ -596,26 +625,18 @@ struct HistoryView: View {
             .buttonStyle(.plain)
             .keyboardShortcut("z", modifiers: .command)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-        .overlay(Capsule().strokeBorder(capsuleStrokeColor, lineWidth: capsuleStrokeWidth))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .historyCapsule(stroke: capsuleStrokeColor, width: capsuleStrokeWidth)
         .onHover { model.setPendingTrashHovered($0) }
         .accessibilityElement(children: .contain)
     }
 
     private func selectionBar(for selected: [HistoryItem]) -> some View {
-        let screenshots = model.imageSelection(from: nil, minimum: 2)
+        let screenshots = HistoryModel.imageSelection(in: selected, minimum: 2)
         return ViewThatFits(in: .horizontal) {
             selectionControls(selected, screenshots: screenshots, compact: false)
             selectionControls(selected, screenshots: screenshots, compact: true)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
-        .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
-        .overlay(Capsule().strokeBorder(capsuleStrokeColor, lineWidth: capsuleStrokeWidth))
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .historyCapsule(stroke: capsuleStrokeColor, width: capsuleStrokeWidth, horizontal: 6, vertical: 5)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Selection actions", bundle: .module))
     }
@@ -673,6 +694,7 @@ struct HistoryView: View {
             SelectionBarButton(symbol: model.deletion.symbol, tint: .red) {
                 model.trashSelection()
             }
+            .disabled(!model.canTrashShown)
             .help(model.deletion.immediately ? Text("Delete Selected", bundle: .module) : Text("Move Selected to Trash", bundle: .module))
             .accessibilityLabel(model.deletion.immediately
                 ? Text("Delete \(selected.count)", bundle: .module)
@@ -684,6 +706,16 @@ struct HistoryView: View {
             .help(Text("Clear Selection", bundle: .module))
             .accessibilityLabel(Text("Clear Selection", bundle: .module))
         }
+    }
+}
+
+private extension View {
+    func historyCapsule(stroke: Color, width: CGFloat, horizontal: CGFloat = 14, vertical: CGFloat = 7) -> some View {
+        padding(.horizontal, horizontal)
+            .padding(.vertical, vertical)
+            .background(Color(nsColor: .windowBackgroundColor), in: Capsule())
+            .overlay(Capsule().strokeBorder(stroke, lineWidth: width))
+            .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
     }
 }
 

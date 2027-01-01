@@ -7,7 +7,11 @@ extension AnnotationCanvasView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         // While dragging or in an active live change, ignore editing keys other than Escape so
         // mid-drag delete/nudge/tool/style keys cannot corrupt the Undo stack.
-        if event.keyCode == 53 { return handleEscape() }
+        if event.keyCode == 53 {
+            // One press backs out one step, even if the key repeats after text editing ends.
+            if !isInPlace, event.isARepeat { return true }
+            return handleEscape()
+        }
         if isDragging || session.isInLiveChange { return true }
         if let delta = arrowDelta(for: event, flags: flags) {
             nudge(by: delta)
@@ -23,6 +27,10 @@ extension AnnotationCanvasView {
             return !isInPlace
         case 51, 117:
             session.deleteSelection()
+            return true
+        case 48 where !isEditingText && flags.subtracting(.capsLock) == .option:
+            guard let onToolsMenu else { return false }
+            if !event.isARepeat { onToolsMenu(event) }
             return true
         case 48 where !isEditingText && flags.subtracting([.shift, .capsLock]).isEmpty:
             return selectAdjacentMark(backward: flags.contains(.shift))
@@ -45,6 +53,8 @@ extension AnnotationCanvasView {
     }
 
     private func handleEscape() -> Bool {
+        // The in-place host owns a drag of the capture frame, even while the canvas has the keys.
+        if isInPlace, session.isInLiveChange, !isDragging, !isEditingText { return false }
         if isPickingColor {
             cancelColorPicker()
         } else if keyboardPlacement != nil {
@@ -57,7 +67,7 @@ extension AnnotationCanvasView {
             session.leavePictureMode()
         } else if !session.selection.isEmpty {
             session.select([])
-        } else if !isInPlace, session.tool != .select {
+        } else if !isInPlace, session.tool != .select, session.tool != openingTool {
             // In place, the view around the canvas puts the tool down in its own order (InPlaceAnnotationView.keyDown).
             session.putToolDownToSelect()
         } else {
@@ -72,12 +82,8 @@ extension AnnotationCanvasView {
             cancelColorPicker()
             return true
         }
-        if session.tool == .crop {
-            commitCrop()
-            session.leavePictureMode()
-            return true
-        }
-        if session.tool == .background {
+        if session.tool.isPictureMode {
+            if session.tool == .crop { commitCrop() }
             session.leavePictureMode()
             return true
         }
@@ -98,6 +104,7 @@ extension AnnotationCanvasView {
     }
 
     private func handleCharacter(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> Bool {
+        if let result = onBackgroundShortcut?(event) { return result }
         if !isEditingText, let index = colorIndex(for: event, flags: flags) { return chooseColor(at: index) }
         guard let action = shortcuts.action(for: event) else { return false }
         return performShortcut(action)
@@ -148,6 +155,7 @@ extension AnnotationCanvasView {
     private func chooseTool(_ tool: AnnotationTool) -> Bool {
         guard !isInPlace || tool.isOfferedInPlace else { return false }
         cancelColorPicker()
+        toolChosen(tool)
         session.tool = tool
         if canInsertMark {
             keyboardPlacement = defaultPlacement
@@ -191,8 +199,8 @@ extension AnnotationCanvasView {
         case ("d", .command): duplicateSelection(nil)
         case ("]", .command): bringForward(nil)
         case ("[", .command): sendBackward(nil)
-        case ("]", [.command, .shift]): bringToFront(nil)
-        case ("[", [.command, .shift]): sendToBack(nil)
+        case ("]", [.command, .shift]), ("}", [.command, .shift]): bringToFront(nil)
+        case ("[", [.command, .shift]), ("{", [.command, .shift]): sendToBack(nil)
         default: return false
         }
         return true

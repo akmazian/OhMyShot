@@ -17,9 +17,12 @@ extension OverlayView {
     }
 
     func confirmSelection(with event: NSEvent) {
+        // Confirm a retained highlight before Shift-Return can anchor a new keyboard frame.
+        if adjustmentState == .kept, !isDraggingSelection,
+           delegate?.overlayView(self, confirmAutomaticWindowWith: event.modifierFlags) == true { return }
         if handleKeyboardFrameReturn(event) { return }
         if confirmAutomaticSelection(with: event.modifierFlags) { return }
-        if confirmWindowSelection(with: event.modifierFlags) { return }
+        if confirmWindowSelection(target: hoveredWindow, element: pickedElement?.frame, modifiers: event.modifierFlags) { return }
         confirmReading(with: event)
     }
 
@@ -28,7 +31,13 @@ extension OverlayView {
         case .color:
             if let pointer = currentPointer { delegate?.overlayView(self, didPickColorAt: global(pointer), modifiers: event.modifierFlags, keyboard: true) }
         case .measure:
-            if !event.isARepeat, let text = measure?.measurement { delegate?.overlayView(self, didCopyMeasurement: text, ending: true) }
+            guard !event.isARepeat else { return }
+            if event.modifierFlags.intersection([.shift, .option, .command, .control]) == .option,
+               measure?.keepBoxAsDrawn() == true {
+                announceValue()
+                return
+            }
+            if canUseMeasurement(), let text = measure?.measurement { delegate?.overlayView(self, didCopyMeasurement: text, ending: true) }
         case .screenshot, .text, .annotate, .record, .scroll:
             super.keyDown(with: event)
         }
@@ -63,7 +72,7 @@ extension OverlayView {
         }
         guard let rect = selection.rect, !selection.isTooSmall else { return announceMissingCorner() }
         let minimum = delegate?.minimumKeyboardAreaSide(for: self) ?? 0
-        guard min(rect.width, rect.height) >= minimum else {
+        guard minimum == 0 || AreaFrame.fitted(rect, in: display.frame, minimum: minimum, pixelsPerPoint: display.pixelsPerPoint) != nil else {
             showMinimumSize(minimum, under: rect)
             return
         }
@@ -95,16 +104,17 @@ extension OverlayView {
         return delegate?.overlayView(self, confirmAutomaticWindowWith: modifiers) == true
     }
 
-    private func confirmWindowSelection(with modifiers: NSEvent.ModifierFlags) -> Bool {
+    @discardableResult
+    func confirmWindowSelection(target: WindowTarget?, element: CGRect?, modifiers: NSEvent.ModifierFlags) -> Bool {
         guard mode == .window else { return false }
         if selectedWindows.count == 1 {
             delegate?.overlayView(self, didSelectWindow: selectedWindows[0], modifiers: modifiers)
         } else if !selectedWindows.isEmpty {
             delegate?.overlayView(self, didSelectWindows: selectedWindows, modifiers: modifiers)
-        } else if let element = pickedElement {
-            delegate?.overlayView(self, didSelectElement: element.frame, modifiers: modifiers)
-        } else if let hoveredWindow {
-            delegate?.overlayView(self, didSelectWindow: hoveredWindow, modifiers: modifiers)
+        } else if let target, let element {
+            delegate?.overlayView(self, didSelectElement: element, in: target, modifiers: modifiers)
+        } else if let target {
+            delegate?.overlayView(self, didSelectWindow: target, modifiers: modifiers)
         } else {
             return false
         }

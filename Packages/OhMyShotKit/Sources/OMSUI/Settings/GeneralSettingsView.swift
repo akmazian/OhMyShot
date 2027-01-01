@@ -4,6 +4,22 @@ import OMSCore
 import OSLog
 import SwiftUI
 
+/// A failed request remains actionable until the requested status is reached, including through System Settings.
+struct LoginItemSetting {
+    private(set) var enabled = false
+    private(set) var failure: (requested: Bool, message: String)?
+
+    mutating func refresh(_ enabled: Bool) {
+        self.enabled = enabled
+        if failure?.requested == enabled { failure = nil }
+    }
+
+    mutating func failed(toEnable requested: Bool, message: String, actual: Bool) {
+        failure = (requested, message)
+        refresh(actual)
+    }
+}
+
 /// Settings › General: the app itself, the folder captures are saved to, and how long captures are kept.
 struct GeneralSettingsView: View {
     @Bindable var settings: SettingsStore
@@ -18,16 +34,25 @@ struct GeneralSettingsView: View {
     var launcherTiles: (() -> LauncherTileChoices)? = nil
     @Environment(SettingsSearchTarget.self) private var searchTarget: SettingsSearchTarget?
     @State private var customizesTiles = false
-    @State private var launchAtLogin = false
-    @State private var loadedLaunchAtLogin = false
-    @State private var loginItemError: String?
+    @State private var loginItem = LoginItemSetting()
     @State private var language = AppLanguage.chosen ?? ""
     @State private var confirmsReset = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
+    private func changeLoginItem(_ enabled: Bool) {
+        do {
+            if enabled != LoginItem.isEnabled { try LoginItem.setEnabled(enabled) }
+            loginItem.refresh(enabled)
+        } catch {
+            Log.app.error("Launch at login couldn’t be turned \(enabled ? "on" : "off", privacy: .public): \(error.localizedDescription, privacy: .public)")
+            loginItem.failed(toEnable: enabled, message: error.localizedDescription, actual: LoginItem.isEnabled)
+        }
+    }
+
     var body: some View {
         SettingsPane {
+            SettingsHeading(title: SettingsSections.startup, first: true)
             SettingsRow(String(localized: "Language", bundle: .module), help: help) {
                 VStack(alignment: .leading, spacing: 4) {
                     Picker(selection: $language) {
@@ -61,30 +86,14 @@ struct GeneralSettingsView: View {
             }
             SettingsRow(String(localized: "Startup", bundle: .module)) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle(isOn: $launchAtLogin) {
+                    Toggle(isOn: Binding(get: { loginItem.enabled }, set: { changeLoginItem($0) })) {
                         Text("Launch at login", bundle: .module)
                     }
-                    .task {
-                        guard !loadedLaunchAtLogin else { return }
-                        loadedLaunchAtLogin = true
-                        launchAtLogin = LoginItem.isEnabled
-                    }
+                    .onAppear { loginItem.refresh(LoginItem.isEnabled) }
                     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                        guard loadedLaunchAtLogin else { return }
-                        launchAtLogin = LoginItem.isEnabled
+                        loginItem.refresh(LoginItem.isEnabled)
                     }
-                    .onChange(of: launchAtLogin) { _, enabled in
-                        guard loadedLaunchAtLogin, enabled != LoginItem.isEnabled else { return }
-                        do {
-                            try LoginItem.setEnabled(enabled)
-                            loginItemError = nil
-                        } catch {
-                            Log.app.error("Launch at login couldn’t be turned \(enabled ? "on" : "off", privacy: .public): \(error.localizedDescription, privacy: .public)")
-                            loginItemError = error.localizedDescription
-                            launchAtLogin = LoginItem.isEnabled
-                        }
-                    }
-                    if let loginItemError {
+                    if let loginItemError = loginItem.failure?.message {
                         // What went wrong in the app's words, the system's own reason on the pointer, and where to do it.
                         SettingsWarning(Text("Couldn’t change Launch at login. You can turn OhMyShot on or off in System Settings.", bundle: .module))
                             .help(loginItemError)
@@ -100,7 +109,9 @@ struct GeneralSettingsView: View {
             if let updates {
                 UpdatesRow(settings: settings, updates: updates)
             }
-            SettingsRow(String(localized: "Menu bar", bundle: .module)) {
+
+            SettingsHeading(title: SettingsSections.appearance)
+            SettingsRow(String(localized: "Menu bar", bundle: .module), help: interfaceHelp) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
                         Toggle(isOn: $settings.showMenuBarIcon) {
@@ -153,46 +164,52 @@ struct GeneralSettingsView: View {
                 }
             }
 
-            SettingsDivider()
+            SettingsHeading(title: SettingsSections.files)
 
             SaveFolderRow(settings: settings, help: [
                 HelpTopic(String(localized: "Save to", bundle: .module), Text("Screenshots, recordings, and text you save go to this folder.", bundle: .module)),
-                HelpTopic(String(localized: "Delete captures immediately", bundle: .module), Text("Captures you delete from a Quick Access card or Capture History are erased instead of going to the Trash, so they can’t be put back. Undo still brings one back for the few seconds before it goes. A copy a card saved goes with it.", bundle: .module)),
+                HelpTopic(String(localized: "Delete captures immediately", bundle: .module), Text("Permanently deletes captures. Quick Access allows Undo only if a delay is set. History allows Undo for one capture and asks for confirmation for a batch. Deleting from a card also removes its own unchanged saved copy.", bundle: .module)),
             ])
+            SettingsRow(String(localized: "Keep captures", bundle: .module)) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Picker(selection: retention.binding) {
+                            ForEach(HistoryRetention.allCases, id: \.self) { retention in
+                                Text(retention.title).tag(retention)
+                            }
+                        } label: {
+                            Text("Keep captures", bundle: .module)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Button(action: openHistory) {
+                            Text("Open Capture History", bundle: .module)
+                        }
+                    }
+                    if settings.historyRetention == .forever {
+                        SettingsWarning(HistoryRetention.foreverNotice)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
             SettingsRow(String(localized: "Deleting", bundle: .module)) {
                 Toggle(isOn: $settings.deletesCapturesImmediately) {
                     Text("Delete captures immediately", bundle: .module)
                 }
             }
-            SettingsRow(String(localized: "Keep captures", bundle: .module)) {
-                HStack(spacing: 8) {
-                    Picker(selection: retention.binding) {
-                        ForEach(HistoryRetention.allCases, id: \.self) { retention in
-                            Text(retention.title).tag(retention)
-                        }
-                    } label: {
-                        Text("Keep captures", bundle: .module)
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Button(action: openHistory) {
-                        Text("Open Capture History", bundle: .module)
-                    }
-                }
-            }
 
-            SettingsDivider()
+            SettingsHeading(title: SettingsSections.privacy)
 
-            SettingsRow(String(localized: "Reset", bundle: .module)) {
-                Button {
-                    confirmsReset = true
-                } label: {
-                    Text("Reset to Default Settings…", bundle: .module)
-                }
-            }
             SettingsRow(String(localized: "Getting Started", bundle: .module)) {
                 Button(action: showOnboarding) {
                     Text("Show the Getting Started Guide…", bundle: .module)
+                }
+            }
+            SettingsRow(String(localized: "Reset", bundle: .module)) {
+                Button(role: .destructive) {
+                    confirmsReset = true
+                } label: {
+                    Text("Reset to Default Settings…", bundle: .module)
                 }
             }
         }
@@ -215,14 +232,26 @@ struct GeneralSettingsView: View {
                 Text("Reset", bundle: .module)
             }
         } message: {
-            Text("Every choice in Settings goes back to how it was when OhMyShot was installed. Your shortcuts, upload destinations, cloud reading, language, approved apps, and capture history stay as they are.", bundle: .module)
+            Text(verbatim: Self.resetMessage(stoppingReplay: settings.replayEnabled))
         }
+    }
+
+    static func resetMessage(stoppingReplay: Bool) -> String {
+        let details = String(localized: "Every choice in Settings goes back to how it was when OhMyShot was installed. Your shortcuts, upload destinations, cloud reading, language, approved apps, and capture history stay as they are.", bundle: .module)
+        guard stoppingReplay else { return details }
+        let warning = String(localized: "This change will clear the replay buffer. Cancel and save a clip first to keep the current footage.", bundle: .module)
+        return warning + "\n\n" + details
     }
 
     /// What the first group explains.
     private var help: [HelpTopic] {
         var topics = [HelpTopic(String(localized: "Language", bundle: .module), Text("OhMyShot can show itself in a language other than the system’s. Missing your language? Translations are welcome on GitHub.", bundle: .module))]
         if updates != nil { topics.append(UpdatesRow.help) }
+        return topics
+    }
+
+    private var interfaceHelp: [HelpTopic] {
+        var topics = [HelpTopic]()
         topics.append(HelpTopic(String(localized: "Show icon", bundle: .module), Text("With the icon hidden, open OhMyShot again from Finder or Spotlight to come back here.", bundle: .module)))
         if SettingsWindowGlass.isAvailable {
             topics.append(HelpTopic(String(localized: "Liquid Glass background", bundle: .module), Text("The Settings window shows what’s behind it through Liquid Glass, as the capture menu in the menu bar does. It stays opaque while Reduce Transparency or Increase Contrast is on in System Settings › Accessibility › Display.", bundle: .module)))

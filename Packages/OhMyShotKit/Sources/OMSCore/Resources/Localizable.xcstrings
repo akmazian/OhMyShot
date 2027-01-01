@@ -1228,6 +1228,40 @@
         }
       }
     },
+    "Beside Pointer" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Junto al puntero"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "À côté du pointeur"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ポインタの横"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指针旁边"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指標旁邊"
+          }
+        }
+      }
+    },
     "Bottom Left" : {
       "localizations" : {
         "es" : {
@@ -2046,6 +2080,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "無法讀取檔案。"
+          }
+        }
+      }
+    },
+    "Couldn’t restore all the saved secrets. Enter them again before uploading." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se pudieron restaurar todas las credenciales guardadas. Vuelve a introducirlas antes de subir archivos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Impossible de restaurer tous les identifiants enregistrés. Saisissez-les à nouveau avant l’envoi."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "保存された認証情報の一部を復元できませんでした。アップロードする前に再入力してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法恢复所有已保存的凭据。请在上传前重新输入。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法回復所有已儲存的憑證。請在上傳前重新輸入。"
           }
         }
       }
@@ -2968,6 +3036,40 @@
         }
       }
     },
+    "Extra Large" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Extra grande"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Très grand"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "特大"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "特大"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "特大"
+          }
+        }
+      }
+    },
     "Fade" : {
       "localizations" : {
         "es" : {
@@ -3236,41 +3338,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "GIF 影像"
-          }
-        }
-      }
-    },
-    "Give it a name." : {
-      "extractionState" : "stale",
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ponle un nombre."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Donnez-lui un nom."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "名前を付けてください。"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "请为它起个名字。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "請為它取個名稱。"
           }
         }
       }
@@ -3713,40 +3780,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "MPEG-4 影片"
-          }
-        }
-      }
-    },
-    "Magnified" : {
-      "localizations" : {
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ampliada"
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Agrandie"
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "拡大"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "放大"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "放大"
           }
         }
       }
@@ -4261,6 +4294,40 @@
         }
       }
     },
+    "None" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ninguno"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucune"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "なし"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無"
+          }
+        }
+      }
+    },
     "Note: Could not fetch this pack’s LICENSE.txt right now. Below is the standard Apache License 2.0 text. The pack’s own LICENSE.txt (including any author notices and modification notes) will still be downloaded and verified by SHA-256 during download." : {
       "localizations" : {
         "es" : {
@@ -4325,6 +4392,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "關閉"
+          }
+        }
+      }
+    },
+    "On Pointer" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sobre el puntero"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sur le pointeur"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ポインタの上"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指针处"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指標處"
           }
         }
       }
@@ -4988,6 +5089,40 @@
         }
       }
     },
+    "Round" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Redonda"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ronde"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "円形"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圆形"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圓形"
+          }
+        }
+      }
+    },
     "S3-compatible storage" : {
       "localizations" : {
         "es" : {
@@ -5363,6 +5498,40 @@
         }
       }
     },
+    "Square" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cuadrada"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carrée"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "四角形"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "方形"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "方形"
+          }
+        }
+      }
+    },
     "Stereo" : {
       "localizations" : {
         "es" : {
@@ -5465,36 +5634,36 @@
         }
       }
     },
-    "The API key is missing from the Keychain. Open the model in Settings › Text and enter it again." : {
+    "The API key is missing from the Keychain. Open the model in Settings › Text & Translation and enter it again." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Falta la clave de API en el Llavero. Abre el modelo en Ajustes › Texto y vuelve a introducirla."
+            "value" : "Falta la clave de API en el Llavero. Abre el modelo en Ajustes › Texto y traducción y vuelve a introducirla."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La clé d’API est absente du trousseau. Ouvrez le modèle dans Réglages › Texte et saisissez-la à nouveau."
+            "value" : "La clé d’API est absente du trousseau. Ouvrez le modèle dans Réglages › Texte et traduction et saisissez-la à nouveau."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "APIキーがキーチェーンにありません。「設定」›「テキスト」でモデルを開いて、もう一度入力してください。"
+            "value" : "APIキーがキーチェーンにありません。「設定」›「テキストと翻訳」でモデルを開いて、もう一度入力してください。"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "钥匙串中没有这个 API 密钥。请在“设置 › 文字”中打开该模型并重新输入。"
+            "value" : "钥匙串中没有这个 API 密钥。请在“设置 › 文字与翻译”中打开该模型并重新输入。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "鑰匙圈中沒有這個 API 密鑰。請在「設定」›「文字」中打開該模型並重新輸入。"
+            "value" : "鑰匙圈中沒有這個 API 密鑰。請在「設定」›「文字與翻譯」中打開該模型並重新輸入。"
           }
         }
       }
@@ -5976,36 +6145,36 @@
         }
       }
     },
-    "The model’s answer had no translation in it. Try again, or choose another model in Settings › Text." : {
+    "The model’s answer had no translation in it. Try again, or choose another model in Settings › Text & Translation." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La respuesta del modelo no incluía ninguna traducción. Vuelve a intentarlo o elige otro modelo en Ajustes › Texto."
+            "value" : "La respuesta del modelo no incluía ninguna traducción. Vuelve a intentarlo o elige otro modelo en Ajustes › Texto y traducción."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "La réponse du modèle ne contenait aucune traduction. Réessayez, ou choisissez un autre modèle dans Réglages › Texte."
+            "value" : "La réponse du modèle ne contenait aucune traduction. Réessayez, ou choisissez un autre modèle dans Réglages › Texte et traduction."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "モデルの回答に翻訳が含まれていませんでした。もう一度試すか、「設定」›「テキスト」で別のモデルを選んでください。"
+            "value" : "モデルの回答に翻訳が含まれていませんでした。もう一度試すか、「設定」›「テキストと翻訳」で別のモデルを選んでください。"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型的回答里没有译文。请再试一次，或在“设置 › 文字”中选择其他模型。"
+            "value" : "模型的回答里没有译文。请再试一次，或在“设置 › 文字与翻译”中选择其他模型。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型的回答裡沒有譯文。請再試一次，或在「設定」›「文字」中選擇其他模型。"
+            "value" : "模型的回答裡沒有譯文。請再試一次，或在「設定」›「文字與翻譯」中選擇其他模型。"
           }
         }
       }
@@ -6532,36 +6701,36 @@
         }
       }
     },
-    "The service doesn’t know this address or model. Check both in Settings › Text." : {
+    "The service doesn’t know this address or model. Check both in Settings › Text & Translation." : {
       "localizations" : {
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "El servicio no reconoce esta dirección o este modelo. Comprueba ambos en Ajustes › Texto."
+            "value" : "El servicio no reconoce esta dirección o este modelo. Comprueba ambos en Ajustes › Texto y traducción."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le service ne connaît pas cette adresse ou ce modèle. Vérifiez les deux dans Réglages › Texte."
+            "value" : "Le service ne connaît pas cette adresse ou ce modèle. Vérifiez les deux dans Réglages › Texte et traduction."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "サービスはこのアドレスまたはモデルを認識しません。「設定」›「テキスト」で両方を確認してください。"
+            "value" : "サービスはこのアドレスまたはモデルを認識しません。「設定」›「テキストと翻訳」で両方を確認してください。"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服务不认识这个地址或模型。请在“设置 › 文字”中检查两者。"
+            "value" : "服务不认识这个地址或模型。请在“设置 › 文字与翻译”中检查两者。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "服務不認得這個位址或模型。請在「設定」›「文字」中檢查兩者。"
+            "value" : "服務不認得這個位址或模型。請在「設定」›「文字與翻譯」中檢查兩者。"
           }
         }
       }
@@ -6811,6 +6980,40 @@
         }
       }
     },
+    "The upload address has more than one value for the same query parameter." : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La dirección de subida contiene varios valores para el mismo parámetro de consulta."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’adresse d’envoi contient plusieurs valeurs pour un même paramètre de requête."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アップロード先のURLで同じクエリパラメータに複数の値が指定されています。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上传地址中同一个查询参数有多个值。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "上傳位址中的同一個查詢參數有多個值。"
+          }
+        }
+      }
+    },
     "The uploader has no request URL." : {
       "localizations" : {
         "es" : {
@@ -6958,7 +7161,7 @@
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Le module de téléversement utilise l’ancien type de réponse « Headers » de ShareX, que ShareX lui-même ne prend plus en charge. Utilisez plutôt {header:nom} dans son URL."
+            "value" : "Le module de téléversement utilise l’ancien type de réponse « Headers » de ShareX, que ShareX lui-même ne prend plus en charge. Utilisez plutôt {header:name} dans son URL."
           }
         },
         "ja" : {
@@ -7017,6 +7220,74 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "這台 Mac 上的空間不足：需要 %1$@，可用 %2$@。"
+          }
+        }
+      }
+    },
+    "Thick" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Grueso"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Épaisse"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "太い"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粗"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "粗"
+          }
+        }
+      }
+    },
+    "Thin" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fino"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fine"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "細い"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "细"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "細"
           }
         }
       }
@@ -7697,6 +7968,40 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "按下 ? 時"
+          }
+        }
+      }
+    },
+    "While ⌘ Is Held" : {
+      "localizations" : {
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Al mantener ⌘"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En maintenant ⌘"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "⌘を押している間"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住 ⌘ 时"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住 ⌘ 時"
           }
         }
       }

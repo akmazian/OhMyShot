@@ -54,6 +54,7 @@ final class PinTextScrollView: NSScrollView {
 final class PinTextView: NSTextView {
     /// The whole text, past what the card lays out.
     let fullText: String
+    let isTruncated: Bool
     /// Unscaled height required to display all laid-out lines at 100 percent zoom.
     let contentHeight: CGFloat
     /// Copies the selection's text, through the pin, which says "Copied".
@@ -64,6 +65,7 @@ final class PinTextView: NSTextView {
 
     init(text: String) {
         fullText = text
+        isTruncated = PinText.isTruncated(text)
         let size = PinText.textSize(for: text)
         let storage = NSTextStorage(attributedString: PinText.scrollableAttributed(text))
         // TextKit 1, as the card's size is measured, so the lines break where the measure said.
@@ -127,8 +129,7 @@ final class PinTextView: NSTextView {
     func linkURL(at point: CGPoint) -> URL? {
         guard let layoutManager, let textContainer, let storage = textStorage,
               layoutManager.glyphRange(for: textContainer).length > 0 else { return nil }
-        var fraction: CGFloat = 0
-        let glyph = layoutManager.glyphIndex(for: point, in: textContainer, fractionOfDistanceThroughGlyph: &fraction)
+        let glyph = layoutManager.glyphIndex(for: point, in: textContainer)
         guard layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).contains(point) else { return nil }
         let charIndex = layoutManager.characterIndexForGlyph(at: glyph)
         guard charIndex < storage.length,

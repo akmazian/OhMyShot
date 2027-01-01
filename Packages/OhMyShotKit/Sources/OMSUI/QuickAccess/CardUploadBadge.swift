@@ -13,6 +13,20 @@ public nonisolated enum CardUpload: Equatable, Sendable {
 
 /// The materials of the small capsules on a card: white (a dark gray in Dark Mode), the hairline, dark ink.
 enum BadgeMaterial {
+    static func configure(_ badge: NSView, label: NSTextField) {
+        badge.wantsLayer = true
+        badge.layer?.shadowOpacity = 0.18
+        badge.layer?.shadowRadius = 4
+        badge.layer?.shadowOffset = CGSize(width: 0, height: 1)
+        label.font = Theme.Typeface.reading(size: 10.5, weight: .semibold)
+    }
+
+    /// A truncating field reports a squeezed size. Measure the full text and leave room for its cell.
+    static func naturalSize(of label: NSTextField) -> NSSize {
+        let size = label.attributedStringValue.size()
+        return NSSize(width: ceil(size.width) + 6, height: ceil(size.height))
+    }
+
     static func apply(to layer: CALayer?, in view: NSView) -> NSColor {
         let dark = view.effectiveAppearance.isDark
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
@@ -30,6 +44,12 @@ enum BadgeMaterial {
 final class CardUploadBadge: NSView {
     /// Cancels while uploading; retries after a failure.
     var onAction: (() -> Void)?
+    var canRetry = true {
+        didSet {
+            guard oldValue != canRetry, case .failed? = display else { return }
+            updateParts()
+        }
+    }
 
     private let mark = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -41,16 +61,12 @@ final class CardUploadBadge: NSView {
     private var ink = NSColor.labelColor
 
     private static let height: CGFloat = 24
-    private static let ringDiameter: CGFloat = 13
+    private static let markWidth: CGFloat = 13
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.shadowOpacity = 0.18
-        layer?.shadowRadius = 4
-        layer?.shadowOffset = CGSize(width: 0, height: 1)
-        label.font = Theme.Typeface.reading(size: 10.5, weight: .semibold)
-        action.font = Theme.Typeface.reading(size: 10.5, weight: .semibold)
+        BadgeMaterial.configure(self, label: label)
+        action.font = label.font
         label.lineBreakMode = .byTruncatingTail
         for shape in [track, ring] {
             shape.fillColor = nil
@@ -127,6 +143,7 @@ final class CardUploadBadge: NSView {
             MainActor.assumeIsolated {
                 guard let self, self.display == nil else { return }
                 self.isHidden = true
+                self.superview?.needsLayout = true
             }
         }
     }
@@ -143,7 +160,7 @@ final class CardUploadBadge: NSView {
         ring.isHidden = !uploading
         track.isHidden = !uploading
         cancelMark.isHidden = !uploading
-        action.isHidden = !failed
+        action.isHidden = !failed || !canRetry
         mark.isHidden = uploading
         switch display {
         case .finished:
@@ -163,22 +180,16 @@ final class CardUploadBadge: NSView {
             .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold).applying(.init(paletteColors: colors)))
     }
 
-    /// The label's text at its natural size: a field that truncates reports a squeezed one of its own.
-    private var labelSize: NSSize {
-        let size = label.attributedStringValue.size()
-        // A text field's cell wants a few points of its own around the text, or it shortens it.
-        return NSSize(width: ceil(size.width) + 6, height: ceil(size.height))
-    }
+    private var labelSize: NSSize { BadgeMaterial.naturalSize(of: label) }
 
-    private var actionWidth: CGFloat {
-        ceil(action.attributedStringValue.size().width) + 6
-    }
+    private var actionWidth: CGFloat { BadgeMaterial.naturalSize(of: action).width }
 
     private var isUploading: Bool {
         if case .uploading? = display { true } else { false }
     }
 
     private var leading: CGFloat { 8 }
+    private var labelX: CGFloat { leading + Self.markWidth + 5 }
 
     /// The most the badge may span: the card's width less the room of the corner buttons on both sides (152 pt
     /// on a medium card); the card sets it.
@@ -193,23 +204,21 @@ final class CardUploadBadge: NSView {
     private var trailing: CGFloat {
         switch display {
         case .uploading: 6 + 14 + 6
-        case .failed: 8 + actionWidth + 11
+        case .failed: canRetry ? 8 + actionWidth + 11 : 9
         default: 9
         }
     }
 
     override var fittingSize: NSSize {
-        let text = ceil(labelSize.width)
-        let mark: CGFloat = (isUploading ? Self.ringDiameter : 13) + 5
         // The percent has room for "99%". A long label is cut with an ellipsis rather than reach the corner buttons.
-        let body: CGFloat = isUploading ? max(text, 28) : text
-        let wide: CGFloat = leading + mark + body + trailing
-        return NSSize(width: min(wide, widest), height: Self.height)
+        let body = isUploading ? max(labelSize.width, 28) : labelSize.width
+        return NSSize(width: min(labelX + body + trailing, widest), height: Self.height)
     }
 
     /// Where a press cancels or retries: the part of the capsule after the label.
     private var actionZone: CGRect {
         switch display {
+        case .failed where !canRetry: .null
         case .uploading, .failed: CGRect(x: label.frame.maxX + 2, y: 0, width: max(bounds.width - label.frame.maxX - 2, 0), height: bounds.height)
         default: .null
         }
@@ -223,7 +232,8 @@ final class CardUploadBadge: NSView {
         CATransaction.setDisableActions(true)
         layer?.cornerRadius = height / 2
         layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: height / 2, cornerHeight: height / 2, transform: nil)
-        let ringBox = CGRect(x: leading, y: (height - Self.ringDiameter) / 2, width: Self.ringDiameter, height: Self.ringDiameter).insetBy(dx: 1, dy: 1)
+        let markBox = CGRect(x: leading, y: (height - Self.markWidth) / 2, width: Self.markWidth, height: Self.markWidth)
+        let ringBox = markBox.insetBy(dx: 1, dy: 1)
         // A ring starts at twelve o'clock and runs clockwise; the layer's own path starts at three.
         let path = CGMutablePath()
         path.addEllipse(in: CGRect(origin: .zero, size: ringBox.size))
@@ -234,10 +244,9 @@ final class CardUploadBadge: NSView {
         ring.path = arc
         ring.frame = ringBox
         CATransaction.commit()
-        mark.frame = CGRect(x: leading, y: (height - 13) / 2, width: 13, height: 13)
-        let labelX = leading + (display.map { if case .uploading = $0 { Self.ringDiameter } else { 13 } } ?? 13) + 5
+        mark.frame = markBox
         let room = max(bounds.width - labelX - trailing, 0)
-        label.frame = CGRect(x: labelX, y: ((height - text.height) / 2).rounded(), width: min(ceil(text.width), room), height: text.height)
+        label.frame = CGRect(x: labelX, y: ((height - text.height) / 2).rounded(), width: min(text.width, room), height: text.height)
         let actionSize = NSSize(width: actionWidth, height: action.intrinsicContentSize.height)
         action.frame = CGRect(x: label.frame.maxX + 8, y: ((height - actionSize.height) / 2).rounded(), width: ceil(actionSize.width), height: actionSize.height)
         cancelMark.frame = CGRect(x: bounds.maxX - 6 - 14, y: (height - 14) / 2, width: 14, height: 14)

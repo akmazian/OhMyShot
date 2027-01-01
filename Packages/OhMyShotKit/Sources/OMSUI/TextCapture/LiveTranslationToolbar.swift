@@ -16,10 +16,26 @@ public final class LiveTranslationToolbar {
         case watching
         case translating
         case paused
-        case needsDownload
+        case needsDownload(TranslationLanguagePair)
         case noText
         case inTarget(String)
-        case failed
+        case failure(TranslationProblem)
+
+        public var title: String {
+            switch self {
+            case .watching: String(localized: "Live Translate", bundle: .module)
+            case .translating: String(localized: "Translating…", bundle: .module)
+            case .paused: String(localized: "Paused", bundle: .module)
+            case .needsDownload(let pair): pair.title
+            case .noText: TranslationProblem.empty.message
+            case .inTarget(let language): String(localized: "Already in \(language)", bundle: .module)
+            case .failure(let problem): problem.message
+            }
+        }
+
+        var download: TranslationLanguagePair? {
+            if case .needsDownload(let pair) = self { pair } else { nil }
+        }
     }
 
     public struct State: Equatable, Sendable {
@@ -72,6 +88,7 @@ public final class LiveTranslationToolbar {
         public var onTogglePause: () -> Void
         public var onRefreshNow: () -> Void
         public var onCopy: () -> Void
+        public var onDownload: (TranslationLanguagePair) -> Void
         public var onClose: () -> Void
 
         public init(
@@ -82,6 +99,7 @@ public final class LiveTranslationToolbar {
             onTogglePause: @escaping () -> Void,
             onRefreshNow: @escaping () -> Void,
             onCopy: @escaping () -> Void = {},
+            onDownload: @escaping (TranslationLanguagePair) -> Void = { _ in },
             onClose: @escaping () -> Void
         ) {
             self.onChangePlacement = onChangePlacement
@@ -91,12 +109,66 @@ public final class LiveTranslationToolbar {
             self.onTogglePause = onTogglePause
             self.onRefreshNow = onRefreshNow
             self.onCopy = onCopy
+            self.onDownload = onDownload
             self.onClose = onClose
         }
     }
 
+    /// The floating panel never takes the keyboard. These commands use the same actions in the
+    /// native menu and launcher, including when the overlay has no translated pixels to show.
+    public static func controlEntries(
+        state: State, actions: Actions, isCurrent: @escaping () -> Bool
+    ) -> [StatusItemController.Entry] {
+        typealias Entry = StatusItemController.Entry
+        let paused = state.status == .paused
+        let pause = paused
+            ? String(localized: "Resume Live Translate", bundle: .module)
+            : String(localized: "Pause Live Translate", bundle: .module)
+        var entries = [Entry(title: pause, systemImage: paused ? "play.fill" : "pause.fill",
+                             isEnabled: isCurrent, immediate: true, perform: actions.onTogglePause)]
+        if let pair = state.status.download {
+            entries.append(Entry(title: pair.title, systemImage: "arrow.down.circle", isEnabled: isCurrent) {
+                actions.onDownload(pair)
+            })
+        }
+        entries.append(Entry(title: String(localized: "Refresh Translation", bundle: .module), systemImage: "arrow.clockwise",
+                             isEnabled: { !paused && isCurrent() }, perform: actions.onRefreshNow))
+        entries.append(Entry(title: String(localized: "Copy Translation", bundle: .module), systemImage: "doc.on.doc",
+                             isEnabled: { state.canCopy && isCurrent() }, perform: actions.onCopy))
+        entries.append(.separator)
+        for (scope, label) in scopeTitles {
+            entries.append(Entry(title: label, isEnabled: isCurrent, isChecked: { state.scope == scope }) {
+                actions.onSelectScope(scope)
+            })
+        }
+        entries.append(Entry(title: String(localized: "Translate Into", bundle: .module), systemImage: "globe") {
+            let choices = [(id: "", name: String(localized: "Automatic", bundle: .module))] + state.availableLanguages
+            return choices.map { choice in
+                Entry(title: choice.name, isEnabled: isCurrent, isChecked: { choice.id == state.targetLanguageID }) {
+                    actions.onChangeTargetLanguage(choice.id)
+                }
+            }
+        })
+        entries.append(.separator)
+        entries.append(Entry(title: String(localized: "Replace original text", bundle: .module),
+                             isEnabled: isCurrent, isChecked: { state.placement == .replace }) { actions.onChangePlacement(.replace) })
+        entries.append(Entry(title: String(localized: "Beside original text", bundle: .module),
+                             isEnabled: isCurrent, isChecked: { state.placement == .beside }) { actions.onChangePlacement(.beside) })
+        entries.append(Entry(title: String(localized: "Show in Recordings", bundle: .module), isEnabled: isCurrent,
+                             isChecked: { state.appearsInRecordings }, perform: actions.onToggleAppearsInRecordings))
+        return entries
+    }
+
+    fileprivate static var scopeTitles: [(ScopeChoice, String)] {
+        [
+            (.wholeScreen, String(localized: "Whole Screen", bundle: .module)),
+            (.area, String(localized: "Select Area…", bundle: .module)),
+            (.window, String(localized: "Select Window…", bundle: .module)),
+        ]
+    }
+
     private let actions: Actions
-    private var panel: ToolbarPanel?
+    private var panel: ControlBarPanel?
     private var view: ToolbarContentView?
     private var lease: ActiveResources.Lease?
     private static let shadowRoom: CGFloat = 24
@@ -122,18 +194,10 @@ public final class LiveTranslationToolbar {
         content.apply(state)
         let size = content.fittingSize
         let capsuleFrame = Self.frame(for: size, near: area, displays: displays)
-        let panel = ToolbarPanel(frame: capsuleFrame.insetBy(dx: -Self.shadowRoom, dy: -Self.shadowRoom))
+        let panel = ControlBarPanel(frame: capsuleFrame.insetBy(dx: -Self.shadowRoom, dy: -Self.shadowRoom))
         content.frame = CGRect(origin: .zero, size: panel.frame.size)
         panel.contentView = content
-        panel.alphaValue = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 0
-        panel.orderFrontRegardless()
-        if panel.alphaValue < 1 {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = Theme.Motion.fade
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                panel.animator().alphaValue = 1
-            }
-        }
+        panel.showWithFade()
         self.panel = panel
         self.view = content
         self.lease = ActiveResources.shared.acquire(.window)
@@ -152,12 +216,17 @@ public final class LiveTranslationToolbar {
         lease = nil
     }
 
-    private func resizePanelIfNeeded(view: ToolbarContentView, panel: ToolbarPanel) {
+    private func resizePanelIfNeeded(view: ToolbarContentView, panel: ControlBarPanel) {
         let desiredWidth = view.fittingSize.width + Self.shadowRoom * 2
         guard abs(desiredWidth - panel.frame.width) > 1 else { return }
         var frame = panel.frame
         frame.origin.x -= (desiredWidth - frame.width) / 2
         frame.size.width = desiredWidth
+        // A long language pair can grow the bar toward an edge after it has been dragged.
+        if let screen = panel.screen {
+            let room = screen.visibleFrame.insetBy(dx: 12 - Self.shadowRoom, dy: 0)
+            frame.origin.x = max(room.minX, min(frame.origin.x, room.maxX - desiredWidth))
+        }
         panel.setFrame(frame.integral, display: true)
         view.frame = CGRect(origin: .zero, size: panel.frame.size)
     }
@@ -176,30 +245,6 @@ public final class LiveTranslationToolbar {
     }
 }
 
-private final class ToolbarPanel: NSPanel {
-    init(frame: CGRect) {
-        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        level = RecordingWindowLevel.chrome
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        hidesOnDeactivate = false
-        isMovableByWindowBackground = true
-        animationBehavior = .none
-        isReleasedWhenClosed = false
-        allowsToolTipsWhenApplicationIsInactive = true
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-}
-
 final class ToolbarContentView: NSView {
     private let actions: LiveTranslationToolbar.Actions
     private var state = LiveTranslationToolbar.State()
@@ -209,7 +254,8 @@ final class ToolbarContentView: NSView {
     private let stack = NSStackView()
     private let statusDot = NSView()
     private let spinner = NSProgressIndicator()
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let downloadButton = CardButton(style: .barIcon, title: String(localized: "Download Languages…", bundle: .module), symbolName: "arrow.down.circle")
     private let replaceButton: CapsuleTextButton
     private let besideButton: CapsuleTextButton
     private let scopeButton: CapsuleTextButton
@@ -219,7 +265,7 @@ final class ToolbarContentView: NSView {
     private let refreshButton = CardButton(style: .barIcon, title: String(localized: "Refresh Translation", bundle: .module), symbolName: "arrow.clockwise")
     private let copyButton = CardButton(style: .barIcon, title: String(localized: "Copy Translation", bundle: .module), symbolName: "doc.on.doc")
     private let closeButton = CardButton(style: .barIcon, title: String(localized: "Stop Live Translate", bundle: .module), symbolName: "xmark")
-    private var displayOptions: (any NSObjectProtocol)?
+    private let displayOptions = DisplayOptionsObserver()
 
     private static let height: CGFloat = 42
 
@@ -227,8 +273,14 @@ final class ToolbarContentView: NSView {
         self.actions = actions
         replaceButton = CapsuleTextButton(title: String(localized: "Replace", bundle: .module))
         besideButton = CapsuleTextButton(title: String(localized: "Beside", bundle: .module))
-        scopeButton = CapsuleTextButton(title: String(localized: "Screen", bundle: .module), showsChevron: true)
-        languageButton = CapsuleTextButton(title: String(localized: "Auto", bundle: .module), showsChevron: true)
+        scopeButton = CapsuleTextButton(
+            title: String(localized: "Screen", bundle: .module),
+            popUpLabel: String(localized: "Choose what Live Translate watches", bundle: .module)
+        )
+        languageButton = CapsuleTextButton(
+            title: String(localized: "Auto", bundle: .module),
+            popUpLabel: String(localized: "Target translation language", bundle: .module)
+        )
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -252,6 +304,10 @@ final class ToolbarContentView: NSView {
         statusLabel.font = Theme.Typeface.label(size: 12, weight: .semibold)
         statusLabel.textColor = .labelColor
         statusLabel.setAccessibilityElement(true)
+        statusLabel.maximumNumberOfLines = 2
+        statusLabel.preferredMaxLayoutWidth = 240
+        downloadButton.target = self
+        downloadButton.action = #selector(downloadClicked)
 
         replaceButton.target = self
         replaceButton.action = #selector(replaceClicked)
@@ -263,11 +319,9 @@ final class ToolbarContentView: NSView {
 
         scopeButton.target = self
         scopeButton.action = #selector(scopeClicked(_:))
-        scopeButton.toolTip = String(localized: "Choose what Live Translate watches", bundle: .module)
 
         languageButton.target = self
         languageButton.action = #selector(languageClicked(_:))
-        languageButton.toolTip = String(localized: "Target translation language", bundle: .module)
 
         recordVisibilityButton.target = self
         recordVisibilityButton.action = #selector(recordVisibilityClicked)
@@ -289,6 +343,7 @@ final class ToolbarContentView: NSView {
         stack.addArrangedSubview(statusDot)
         stack.addArrangedSubview(spinner)
         stack.addArrangedSubview(statusLabel)
+        stack.addArrangedSubview(downloadButton)
         stack.addArrangedSubview(makeDivider())
         stack.addArrangedSubview(replaceButton)
         stack.addArrangedSubview(besideButton)
@@ -317,36 +372,14 @@ final class ToolbarContentView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    isolated deinit {
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
-    }
-
     override var fittingSize: NSSize {
         NSSize(width: ceil(stack.fittingSize.width), height: Self.height)
     }
 
-    private var capsuleRect: CGRect {
-        let size = fittingSize
-        return CGRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height)
-    }
-
     override func layout() {
         super.layout()
-        let capsule = capsuleRect
-        let radius = capsule.height / 2
-        container.frame = capsule
-        GlassSurface.layout(container: container, cornerRadius: radius)
-        backing.frame = container.bounds
-        backing.layer?.cornerRadius = radius
-        stack.frame = backing.bounds
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        rim.frame = backing.bounds
-        let inset = rim.lineWidth / 2
-        rim.path = CGPath(roundedRect: backing.bounds.insetBy(dx: inset, dy: inset), cornerWidth: radius - inset, cornerHeight: radius - inset, transform: nil)
-        CATransaction.commit()
-        layer?.shadowPath = CGPath(roundedRect: capsule, cornerWidth: radius, cornerHeight: radius, transform: nil)
         applyAppearance()
+        layoutToolbarCapsule(container: container, backing: backing, stack: stack, rim: rim)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -356,29 +389,14 @@ final class ToolbarContentView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let displayOptions { NSWorkspace.shared.notificationCenter.removeObserver(displayOptions) }
-        displayOptions = nil
-        guard window != nil else { return }
-        displayOptions = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.installContainer()
-                self?.needsLayout = true
-            }
+        displayOptions.update(attached: window != nil) { [weak self] in
+            self?.installContainer()
+            self?.needsLayout = true
         }
     }
 
     private func installContainer() {
-        let wantsSolid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        let isSolid = !GlassSurface.isGlass(container) && container.superview != nil
-        guard container.superview == nil || wantsSolid != isSolid else { return }
-        container.removeFromSuperview()
-        backing.removeFromSuperview()
-        container = GlassSurface.makeContainer(reduceTransparency: wantsSolid)
-        GlassSurface.attach(backing: backing, to: container)
-        addSubview(container, positioned: .below, relativeTo: nil)
-        needsLayout = true
+        installToolbarCapsule(container: &container, backing: backing)
     }
 
     func apply(_ state: LiveTranslationToolbar.State) {
@@ -387,15 +405,12 @@ final class ToolbarContentView: NSView {
         statusDot.isHidden = busy
         spinner.isHidden = !busy
         if busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-        statusLabel.stringValue = switch state.status {
-        case .watching: String(localized: "Live Translate", bundle: .module)
-        case .translating: String(localized: "Translating…", bundle: .module)
-        case .paused: String(localized: "Paused", bundle: .module)
-        case .needsDownload: String(localized: "Language Pack Needed", bundle: .module)
-        case .noText: String(localized: "No text found", bundle: .module)
-        case .inTarget(let language): String(localized: "Already in \(language)", bundle: .module)
-        case .failed: String(localized: "Couldn’t translate", bundle: .module)
-        }
+        statusLabel.stringValue = state.status.title
+        statusLabel.toolTip = statusLabel.stringValue
+        downloadButton.isHidden = state.status.download == nil
+        if let pair = state.status.download { downloadButton.title = pair.title }
+        refreshButton.isEnabled = state.status != .paused
+        refreshButton.alphaValue = refreshButton.isEnabled ? 1 : 0.4
         copyButton.isEnabled = state.canCopy
         copyButton.alphaValue = state.canCopy ? 1 : 0.4
 
@@ -413,10 +428,9 @@ final class ToolbarContentView: NSView {
 
         recordVisibilityButton.isSelected = state.appearsInRecordings
         recordVisibilityButton.symbolName = state.appearsInRecordings ? "video.fill" : "video.slash"
-        recordVisibilityButton.symbolTint = state.appearsInRecordings ? .controlAccentColor : nil
         recordVisibilityButton.title = state.appearsInRecordings
-            ? String(localized: "Visible in recordings (click to hide from recordings)", bundle: .module)
-            : String(localized: "Hidden from recordings (click to include in recordings)", bundle: .module)
+            ? String(localized: "Included in OhMyShot area and display recordings. Click to hide.", bundle: .module)
+            : String(localized: "Hidden from OhMyShot area and display recordings. Click to include.", bundle: .module)
 
         let paused = state.status == .paused
         pauseButton.isSelected = paused
@@ -440,7 +454,7 @@ final class ToolbarContentView: NSView {
                 : NSColor.separatorColor.cgColor
             statusDot.layer?.backgroundColor = switch state.status {
             case .watching, .noText, .inTarget, .translating: NSColor.systemGreen.cgColor
-            case .paused, .needsDownload, .failed: NSColor.systemOrange.cgColor
+            case .paused, .needsDownload, .failure: NSColor.systemOrange.cgColor
             }
         }
     }
@@ -457,23 +471,24 @@ final class ToolbarContentView: NSView {
     @objc private func besideClicked() { actions.onChangePlacement(.beside) }
     @objc private func recordVisibilityClicked() { actions.onToggleAppearsInRecordings() }
     @objc private func pauseClicked() { actions.onTogglePause() }
-    @objc private func refreshClicked() { actions.onRefreshNow() }
+    @objc private func refreshClicked() { if state.status != .paused { actions.onRefreshNow() } }
+    @objc private func downloadClicked() {
+        if let pair = state.status.download { actions.onDownload(pair) }
+    }
     @objc private func copyClicked() { if state.canCopy { actions.onCopy() } }
     @objc private func closeClicked() { actions.onClose() }
 
+    private func addChoice(to menu: NSMenu, title: String, id: String, selected: String, action: Selector) {
+        let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = id
+        item.state = id == selected ? .on : .off
+    }
+
     @objc private func scopeClicked(_ sender: NSView) {
         let menu = NSMenu()
-        let items: [(LiveTranslationToolbar.ScopeChoice, String)] = [
-            (.wholeScreen, String(localized: "Whole Screen", bundle: .module)),
-            (.area, String(localized: "Select Area…", bundle: .module)),
-            (.window, String(localized: "Select Window…", bundle: .module)),
-        ]
-        for (choice, title) in items {
-            let item = NSMenuItem(title: title, action: #selector(scopeChosen(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.rawValue
-            item.state = state.scope == choice ? .on : .off
-            menu.addItem(item)
+        for (choice, title) in LiveTranslationToolbar.scopeTitles {
+            addChoice(to: menu, title: title, id: choice.rawValue, selected: state.scope.rawValue, action: #selector(scopeChosen(_:)))
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
     }
@@ -486,19 +501,12 @@ final class ToolbarContentView: NSView {
 
     @objc private func languageClicked(_ sender: NSView) {
         let menu = NSMenu()
-        let auto = NSMenuItem(title: String(localized: "Automatic", bundle: .module), action: #selector(languageChosen(_:)), keyEquivalent: "")
-        auto.target = self
-        auto.representedObject = ""
-        auto.state = state.targetLanguageID.isEmpty ? .on : .off
-        menu.addItem(auto)
+        let action = #selector(languageChosen(_:))
+        addChoice(to: menu, title: String(localized: "Automatic", bundle: .module), id: "", selected: state.targetLanguageID, action: action)
         if !state.availableLanguages.isEmpty {
             menu.addItem(.separator())
             for option in state.availableLanguages {
-                let item = NSMenuItem(title: option.name, action: #selector(languageChosen(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = option.id
-                item.state = state.targetLanguageID == option.id ? .on : .off
-                menu.addItem(item)
+                addChoice(to: menu, title: option.name, id: option.id, selected: state.targetLanguageID, action: action)
             }
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 4), in: sender)
@@ -515,6 +523,7 @@ private final class CapsuleTextButton: NSControl {
     var label: String {
         didSet {
             guard label != oldValue else { return }
+            if showsChevron { setAccessibilityValue(label) } else { setAccessibilityLabel(label) }
             invalidateIntrinsicContentSize()
             needsDisplay = true
         }
@@ -522,6 +531,8 @@ private final class CapsuleTextButton: NSControl {
     var isSelected = false {
         didSet {
             guard isSelected != oldValue else { return }
+            setAccessibilityValue(NSNumber(value: isSelected))
+            invalidateIntrinsicContentSize()
             needsDisplay = true
         }
     }
@@ -529,13 +540,21 @@ private final class CapsuleTextButton: NSControl {
     private var hovering = false { didSet { needsDisplay = true } }
     private var pressed = false { didSet { needsDisplay = true } }
 
-    init(title: String, showsChevron: Bool = false) {
+    init(title: String, popUpLabel: String? = nil) {
         self.label = title
-        self.showsChevron = showsChevron
+        self.showsChevron = popUpLabel != nil
         super.init(frame: .zero)
         setAccessibilityElement(true)
-        setAccessibilityRole(showsChevron ? .popUpButton : .button)
-        setAccessibilityLabel(title)
+        if let popUpLabel {
+            toolTip = popUpLabel
+            setAccessibilityRole(.popUpButton)
+            setAccessibilityLabel(popUpLabel)
+            setAccessibilityValue(title)
+        } else {
+            setAccessibilityRole(.radioButton)
+            setAccessibilityLabel(title)
+            setAccessibilityValue(NSNumber(value: isSelected))
+        }
     }
 
     @available(*, unavailable)
@@ -552,6 +571,10 @@ private final class CapsuleTextButton: NSControl {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func accessibilityPerformPress() -> Bool {
+        sendAction(action, to: target)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
@@ -562,18 +585,7 @@ private final class CapsuleTextButton: NSControl {
     override func mouseExited(with event: NSEvent) { hovering = false }
 
     override func mouseDown(with event: NSEvent) {
-        NSApp.preventWindowOrdering()
-        pressed = true
-        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-            let inside = bounds.contains(convert(next.locationInWindow, from: nil))
-            if next.type == .leftMouseUp {
-                pressed = false
-                if inside { sendAction(action, to: target) }
-                return
-            }
-            pressed = inside
-        }
-        pressed = false
+        trackButtonPress { pressed = $0 }
     }
 
     override func draw(_ dirtyRect: NSRect) {

@@ -6,6 +6,103 @@ The log distinguishes measured CPU time and footprint from macOS process energy 
 Targets: idle CPU 0.0% (60 s average), fewer than 1 idle wakeup per second, footprint under 30 MB after
 launch and under 60 MB after use.
 
+## Selection pointer on two Retina displays (2026-12-31)
+
+[Issue #174](https://github.com/MMFoundation/OhMyShot/issues/174) reported a stuttering pointer for about a
+second after the screenshot shortcut on a Mac mini M4. With a round or square magnifier beside the pointer,
+macOS now moves the crosshair independently of the lens. Nudging a dragged corner with an arrow key still
+draws it at the adjusted pixel. For live capture, adjacent pointer moves with the same modifiers collapse to
+the latest position while popup windows are being compared. A test that queued 1,007 events now delivers
+seven, preserving both directions of a drag and every button and modifier transition.
+
+An optimized replay on an M3 Max with macOS 27.4 and Xcode 27.2 used two synthetic 1920 × 1080 point displays
+at 2×. Each of three processes opened the area picker ten times and dispatched 120 pointer events per opening.
+Frames were prepared in memory, panels stayed behind the scenes and each movement flushed Core Animation.
+The following are medians of the three per-process measurements.
+
+| Measurement | Before, `ae690857` | After the pointer and magnifier changes |
+| --- | ---: | ---: |
+| Median CPU-side time per move | 0.119 ms | 0.110 ms |
+| 95th percentile per move | 0.224 ms | 0.230 ms |
+| Median time for both injected frames | 5.98 ms | 8.08 ms |
+| Moves with an app-drawn crosshair on the first display, out of 600 | 600 | 0 |
+
+These measurements show the change in cursor ownership. Neither set of timings reproduces the reported
+one-second stall. This replay excludes ScreenCaptureKit, hardware event delivery, frame presentation and
+the reporter’s particular two-monitor setup. Run it alone to avoid other suites queuing work on the main actor.
+
+```sh
+OMS_POINTER_BENCHMARK=1 swift test --package-path Packages/OhMyShotKit -c release -Xswiftc -DDEBUG --filter dualRetinaPointerLatency
+```
+
+To exercise ScreenCaptureKit, the second replay creates two solid-color windows behind the desktop.
+The filter admits only those windows from the test process. Each supplies a 3840 × 2160 frame.
+The picker starts receiving 120 moves per second once its first frame arrives, including while it
+waits for the second. The test records both frame arrival times, the duration of each update through
+the Core Animation flush, and how late the main actor started each scheduled move. It checks each
+window's color in memory. It leaves the physical cursor in place and writes no screen images.
+Run the two versions in sequence. When two Swift test processes took these pictures at the same time,
+ReplayKit interrupted their connections and dropped the screenshot completions. Those runs timed out
+before the first frame. Neither run measures pointer movement after the picker becomes ready.
+
+```sh
+OMS_POINTER_WINDOW_BENCHMARK=1 swift test --package-path Packages/OhMyShotKit -c release -Xswiftc -DDEBUG --no-parallel --filter pointerWhileCapturingTwoOwnWindows
+```
+
+On the same M3 Max, the first frame in three fresh processes took 249–295 ms. Across 15 openings
+the median was 36.7 ms for the first frame and 68.8 ms for both. Of 1,800 scheduled moves, one
+started more than 8.33 ms late (8.62 ms) and the longest update took 3.77 ms. A scheduled move
+does not measure hardware event delivery or when the physical displays presented the new pixels.
+
+For a separate comparison with the version in the report, I ran the same test from `9242089e`
+against the sources of `v0.13.4` and `9242089e`, alternating builds for three processes each.
+The table shows medians of the 3 first openings, 12 later openings, and 15 per-opening movement
+statistics. The small differences do not establish a speedup. Both versions need a check on the
+reported dual-display Mac mini to verify the original symptom.
+
+| Measurement | `v0.13.4` | `9242089e` |
+| --- | ---: | ---: |
+| First frame, first opening | 249.7 ms | 262.5 ms |
+| First frame, subsequent openings | 37.6 ms | 36.8 ms |
+| Median time per move | 0.431 ms | 0.415 ms |
+| 95th percentile per move | 0.567 ms | 0.546 ms |
+| Updates over 8.33 ms, out of 1,800 | 0 | 0 |
+| Scheduled moves starting over 8.33 ms late | 0 | 2 |
+
+## Live Production, launcher and history after 0.13.2
+
+Measured against `3a796594` on an M3 Max, macOS 27.4, Xcode 27.2 and Swift 6.4. These are Release
+measurements of individual operations with synthetic inputs. The monitor numbers count Core Image
+renders per second after warmup. A still can reuse its rendered buffer while the engine continues
+to check the input lease. A changed source, format, geometry or dissolve requires fresh pixels.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Two different still images, 4K monitors | 23.99 renders/s | 0 renders/s |
+| Moving Program and still Preview, 4K monitors | 24.15 renders/s | 11.87 renders/s |
+| Two moving images, minimized with no outputs | 23.78 renders/s | 0 renders/s |
+| Minimized with the camera sink active | 41.69 renders/s | 29.94 renders/s |
+| Layout and keyboard rows, 43 commands, default cards | 85.87 µs | 21.98 µs |
+| Layout and keyboard rows, 43 commands, compact list | 89.06 µs | 22.81 µs |
+| Annotate Latest Capture availability, 5,000 screenshots, new store | 206.19 ms | 8.23 ms |
+| Same availability check, repeated | 225.42 ms | 0.039 ms |
+
+Four runs per engine configuration and revision gave the monitor medians. The in-memory camera
+sink still received about 30 frames/s while minimized. The launcher measured main-thread CPU time
+over 24 alternating batches of 1,000 layouts on each revision. The history check used seven trials
+per revision with the same files. A new store can still benefit from the file system cache.
+When the user activates the command, finding the newest screenshot still requires a full listing.
+It now runs off the main actor and the editor rechecks the selected file on return.
+
+The history grid now derives its selection once per view evaluation. With 5,000 synthetic rows and
+one selected screenshot, validating the grid's twelve commands took 0.246 ms instead of 11.671 ms.
+With a source-app filter it took 0.585 ms instead of 9.707 ms. These are medians of five alternating
+rounds of nine measurements with the same `-Osize` build settings. They exclude drawing and file I/O.
+
+Run `Scripts/test-live-production.sh` for frame reuse, minimization, interrupted dissolves and
+launcher regressions. Run `OMS_HISTORY_SPEED=1 swift test --package-path Packages/OhMyShotKit -c release --filter HistoryScanSpeedTests`
+for a local comparison with a full history scan.
+
 ## OhMyShot 0.12.0 build 18 on Apple silicon
 
 The following checks use an M3 Max running macOS 27.3 and Xcode 27.2 (27B5019j).
@@ -3134,6 +3231,23 @@ export session saw three luma bytes there one level apart. In `StudioCompositorT
 209 to 212 of 360 frames over three runs, is 6.0 s long in all and in its video track, seeks into held frames correctly, and shows at
 every 1/60 s the picture the movie made of every frame shows, to a mean difference of at most 0.28. A long
 recording whose pointer never rests is no faster: it has no frames to hand back.
+
+### Keeping isolated repeats in Studio exports (2026-12-28)
+
+A 60 fps timeline requests every frame of a 30 fps recording twice. The second request may reuse the first
+picture or draw it again, depending on when the GPU finishes. Skipping each reused picture gave a different
+sequence of timestamps on all 40 Standard exports of the four-second scrolling page above. The exporter now
+keeps the first repeat, skips further repeats in a still stretch, and keeps the final frame.
+
+With the same 252,672-byte input, the Standard estimate was 285,419 bytes. In 40 runs per quality, the median
+Standard export went from 349,340 to 285,164 bytes. All three qualities kept the same 240 timestamps after the
+change. The encoder could still insert extra keyframes, with the largest Standard movie reaching 334,303 bytes.
+
+On the 30-second mixed benchmark above, three interleaved Debug runs per version gave medians of 876 → 890
+encoded frames out of 1,800, 12.83 → 12.84 MB, 3.92 → 3.88 s of process CPU time and 7.08 → 7.87 s elapsed.
+Other builds were running, and the elapsed ranges overlapped. These timings are observations only.
+The source-based estimate still misses work added to a mostly still recording. The mixed benchmark's zooms,
+cursor and overlays produced a 12.84 MB movie from a 1.82 MB source for which the estimate was 2.05 MB.
 
 ## OCR — Vision's first reading after its cache is emptied (2026-11-07)
 

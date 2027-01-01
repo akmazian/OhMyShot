@@ -76,11 +76,13 @@ struct CaptureLauncherTests {
         #expect(choices.tools.map(\.title) == ["Pick Color"])
     }
 
-    @Test func onlyAreaCaptureShortcutsKeepAnOpenLauncherAvailable() {
-        for shortcut: CaptureShortcut in [.captureArea, .captureAreaAndCopy, .captureAreaAndSave, .captureAreaAndAnnotate, .captureAreaAndUpload, .pinArea] {
+    @Test func stillCaptureShortcutsKeepAnOpenLauncherAvailable() {
+        for shortcut: CaptureShortcut in [.captureArea, .captureAreaAndCopy, .captureAreaAndSave, .captureAreaAndAnnotate,
+                                          .captureAreaAndUpload, .pinArea, .captureFullscreen, .captureFullscreenAndUpload,
+                                          .captureWindow, .allInOne, .annotateArea] {
             #expect(StatusItemController.shouldKeepLauncherOpen(for: shortcut))
         }
-        for shortcut: CaptureShortcut in [.captureFullscreen, .captureWindow, .annotateArea, .captureText] {
+        for shortcut: CaptureShortcut in [.captureText, .recordScreen, .scrollingCapture, .toggleReplay] {
             #expect(!StatusItemController.shouldKeepLauncherOpen(for: shortcut))
         }
     }
@@ -98,7 +100,7 @@ struct CaptureLauncherTests {
         scrolling = true
         #expect(launcher.activeEntries.map(\.title) == ["Cancel Scrolling Capture"])
         #expect(launcher.captureTiles.first?.currentTitle?() == "Finish Scrolling Capture")
-        // An optional command with a shortcut is a tile while it is there, never a cancellation.
+        // An optional tool with a shortcut stays in Tools while available.
         #expect(launcher.toolTiles.isEmpty)
         formula = true
         #expect(launcher.toolTiles.map(\.title) == ["Capture Formula"])
@@ -189,14 +191,14 @@ struct CaptureLauncherTests {
         #expect(launcher.rows.map { $0.entries.map(\.title) }.prefix(4) == [
             ["Cancel Scrolling Capture"], ["Capture Area", "Capture Window"], ["Pick Color"], ["More Area Captures"],
         ])
-        #expect(launcher.rows.map(\.columns).prefix(4) == [1, 4, 4, 2])
+        #expect(launcher.rows.map(\.columns).prefix(4) == [1, 4, 2, 2])
         scrolling = false
         #expect(launcher.rows.first?.entries.map(\.title) == ["Capture Area", "Capture Window"])
     }
 
     /// The launcher replaces the status menu on a left click, so every command in it is there exactly once: a
-    /// command with a shortcut as a tile, where its keys can be changed, and one without as a row.
-    @Test func everyStatusMenuCommandAppearsOnceAsATileExactlyWhenItHasAShortcut() {
+    /// command with a shortcut exposes an editor on its card or Tools row.
+    @Test func everyShortcutCommandAppearsOnceWithAnInlineEditor() {
         let launcher = model(
             [
                 .init(title: "All-In-One", shortcut: .allInOne) {},
@@ -236,8 +238,8 @@ struct CaptureLauncherTests {
     }
 
     /// The status menu keeps Pin from Clipboard and Hide Pins in Images & Pins' menus; with shortcuts of their own they
-    /// are tiles too, after the tools, and Restore Recently Closed is one among the history's.
-    @Test func thePinCommandsAndRestoreRecentlyClosedAreTiles() {
+    /// also appear in Tools alongside Restore Recently Closed and the other history commands.
+    @Test func thePinCommandsAndRestoreRecentlyClosedStayInPairedToolsRows() {
         let launcher = model(
             [.init(title: "Capture Area", shortcut: .captureArea) {}],
             tools: [.init(title: "Pick Color", shortcut: .pickColor) {}],
@@ -254,7 +256,9 @@ struct CaptureLauncherTests {
         #expect(launcher.toolTiles.map(\.title) == ["Pick Color", "Pin from Clipboard", "Hide Pins", "Capture History…", "Restore Recently Closed"])
         #expect(launcher.moreRows.isEmpty)
         #expect(launcher.imageRows.map(\.title) == ["From Clipboard", "Pins"])
-        #expect(launcher.rows.map { $0.entries.map(\.title) }[1] == ["Pick Color", "Pin from Clipboard", "Hide Pins", "Capture History…"])
+        #expect(launcher.rows.map { $0.entries.map(\.title) }[1...3] == [
+            ["Pick Color", "Pin from Clipboard"], ["Hide Pins", "Capture History…"], ["Restore Recently Closed"],
+        ])
     }
 
     /// The launcher scrolling the arrow keys' command into view moves another under a pointer that stays still: that
@@ -339,30 +343,12 @@ struct CaptureLauncherTests {
     }
 
     @Test func tabAndBacktabClearArrowKeyHighlightSoFocusNeverDesyncs() {
-        let controller = StatusItemController(
-            captureEntries: [
-                .init(title: "Capture Area", shortcut: .captureArea) {},
-                .init(title: "Capture Window", shortcut: .captureWindow) {},
-            ],
-            openSettings: {},
-            editShortcut: { _ in },
-            quit: {}
-        )
-        controller.launcherModel = CaptureLauncherModel(
-            captureEntries: [
-                .init(title: "Capture Area", shortcut: .captureArea) {},
-                .init(title: "Capture Window", shortcut: .captureWindow) {},
-            ],
-            toolEntries: [],
-            imageEntries: [],
-            historyEntries: [],
-            priorityEntries: [],
-            appEntries: [],
-            debugEntries: [],
-            openSettings: {},
-            editShortcut: { _ in },
-            quit: {}
-        )
+        let entries: [StatusItemController.Entry] = [
+            .init(title: "Capture Area", shortcut: .captureArea) {},
+            .init(title: "Capture Window", shortcut: .captureWindow) {},
+        ]
+        let controller = StatusItemController(captureEntries: entries, openSettings: {}, editShortcut: { _ in }, quit: {})
+        controller.launcherModel = model(entries)
 
         // Down arrow activates arrow-key highlight.
         #expect(controller.handleLauncherKey(code: 125, modifiers: []))
@@ -394,7 +380,7 @@ struct CaptureLauncherTests {
             paused: false
         )
         let activeTitles = active.items.filter { !$0.isSeparatorItem }.map(\.title)
-        #expect(activeTitles.count == 5)
+        #expect(activeTitles.count == 6)
         #expect(activeTitles.contains(String(localized: "Pause", bundle: .module)))
         #expect(activeTitles.contains(String(localized: "Mute Microphone", bundle: .module)))
         #expect(activeTitles.contains(String(localized: "Draw on Screen", bundle: .module)))
@@ -406,7 +392,7 @@ struct CaptureLauncherTests {
             paused: true
         )
         let pausedTitles = paused.items.filter { !$0.isSeparatorItem }.map(\.title)
-        #expect(pausedTitles.count == 3)
+        #expect(pausedTitles.count == 4)
         #expect(pausedTitles.contains(String(localized: "Resume", bundle: .module)))
         #expect(pausedTitles.contains(String(localized: "Unmute Microphone", bundle: .module)))
     }
@@ -419,9 +405,10 @@ struct CaptureLauncherTests {
                 actions: .init(toggleCameraFill: { toggles += 1 }, cameraFills: fills, stop: {}), paused: false
             ).items.filter { !$0.isSeparatorItem }.map(\.title)
         }
-        #expect(titles(true) == [String(localized: "Show Camera in a Bubble", bundle: .module), String(localized: "Stop Recording", bundle: .module)])
+        #expect(titles(true) == [String(localized: "Show Camera in a Bubble", bundle: .module), AppIdentity.displayName,
+                                 String(localized: "Stop Recording", bundle: .module)])
         #expect(titles(false).first == String(localized: "Fill the Recording with the Camera", bundle: .module))
-        #expect(controller.makeRecordingMenu(actions: .init(stop: {}), paused: false).items.count == 1)
+        #expect(controller.makeRecordingMenu(actions: .init(stop: {}), paused: false).items.count == 3)
     }
 
     /// The launcher watches for a click in another app while it is open, once however often it is shown, and such a
@@ -482,7 +469,7 @@ struct CaptureLauncherTests {
 
         #expect(launcher.moreRows.isEmpty)
         #expect(launcher.imageRows.map(\.title) == ["Pins", "Open Image"])
-        #expect(launcher.customizableAppRows.map(\.title) == ["Join Discord", "Keyboard Shortcuts…"])
+        #expect(launcher.customizableAppRows.map(\.title) == ["Join Discord", String(localized: "Keyboard Shortcuts…", bundle: .module)])
         #expect(launcher.orderedSections == [.tools, .imagesAndPins, .capture, .more])
         // Even with the App section hidden, Quit remains reachable in the final footer slice.
         #expect(launcher.rows.first?.entries.map(\.title) == ["Pick Color"])
@@ -536,32 +523,48 @@ struct CaptureLauncherTests {
     @Test func inlineShortcutSessionRecordsClearsCancelsAndPausesGlobalHotkeys() throws {
         let suite = "CaptureLauncherTests-Inline-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        let snapshot = [CaptureShortcut.captureArea, .captureWindow].map { ($0.name, KeyboardShortcuts.getShortcut(for: $0.name)) }
-        defer {
-            for (name, keys) in snapshot { KeyboardShortcuts.setShortcut(keys, for: name) }
-            defaults.removePersistentDomain(forName: suite)
-        }
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         let session = LauncherShortcutSession()
+        let input = ShortcutTestKeyboard()
+        input.connect(session)
         session.defaults = defaults
+        defer { session.stop() }
         let existing = KeyboardShortcuts.Shortcut(.k, modifiers: [.command, .shift])
-        HotkeyCenter.setAssignedShortcut(.keys(existing), for: CaptureShortcut.captureWindow.name, in: defaults)
+        let unrelated = KeyboardShortcuts.Shortcut(.u, modifiers: [.command, .shift])
+        input.keys[CaptureShortcut.captureWindow.name] = existing
+        input.keys[CaptureShortcut.captureFullscreen.name] = existing
+        input.keys[CaptureShortcut.captureText.name] = unrelated
+        func assignment(_ shortcut: CaptureShortcut) -> AssignedShortcut? {
+            HotkeyCenter.assignedShortcut(for: shortcut.name, in: defaults, keyboard: input.keyboard)
+        }
 
         session.begin(.captureArea)
         #expect(session.isRecording && session.editing == .captureArea)
-        #expect(ModifierDoubleTapMonitor.isPausedForRecording)
+        #expect(input.isPausedForRecording && !input.isEnabled)
 
-        // Pressing ⇧⌘K assigns it to Capture Area and clears Capture Window.
+        // A conflict asks before either command is changed. Escape or Cancel leaves both owners alone.
+        var ownerNames = ""
+        session.confirmReassignment = { ownerNames = $0; return false }
         let assignEvent = try #require(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
             timestamp: 1, windowNumber: 0, context: nil, characters: "K",
             charactersIgnoringModifiers: "k", isARepeat: false, keyCode: UInt16(kVK_ANSI_K)
         ))
-        #expect(session.processEvent(assignEvent))
+        #expect(session.processEvent(assignEvent, menu: nil, takenBySystem: { _ in false }))
+        #expect(ownerNames.contains(CaptureShortcut.captureWindow.title) && ownerNames.contains(CaptureShortcut.captureFullscreen.title))
+        #expect(assignment(.captureArea) == nil && assignment(.captureWindow) == .keys(existing))
+        #expect(assignment(.captureFullscreen) == .keys(existing))
+        #expect(!session.isRecording && input.isEnabled && !input.isPausedForRecording)
+        session.confirmReassignment = { _ in true }
+        session.begin(.captureArea)
+        #expect(session.processEvent(assignEvent, menu: nil, takenBySystem: { _ in false }))
         #expect(!session.isRecording)
-        #expect(!ModifierDoubleTapMonitor.isPausedForRecording)
-        #expect(HotkeyCenter.assignedShortcut(for: CaptureShortcut.captureArea.name, in: defaults) == .keys(existing))
-        #expect(HotkeyCenter.assignedShortcut(for: CaptureShortcut.captureWindow.name, in: defaults) == nil)
+        #expect(!input.isPausedForRecording && input.isEnabled)
+        #expect(assignment(.captureArea) == .keys(existing))
+        #expect(assignment(.captureWindow) == nil)
+        #expect(assignment(.captureFullscreen) == nil)
+        #expect(assignment(.captureText) == .keys(unrelated))
 
         // Escape cancels without modifying the stored shortcut.
         session.begin(.captureArea)
@@ -572,7 +575,7 @@ struct CaptureLauncherTests {
         ))
         #expect(session.processEvent(escEvent))
         #expect(!session.isRecording)
-        #expect(HotkeyCenter.assignedShortcut(for: CaptureShortcut.captureArea.name, in: defaults) == .keys(existing))
+        #expect(assignment(.captureArea) == .keys(existing))
 
         // Delete clears the shortcut.
         session.begin(.captureArea)
@@ -583,7 +586,8 @@ struct CaptureLauncherTests {
         ))
         #expect(session.processEvent(delEvent))
         #expect(!session.isRecording)
-        #expect(HotkeyCenter.assignedShortcut(for: CaptureShortcut.captureArea.name, in: defaults) == nil)
+        #expect(assignment(.captureArea) == nil)
+        #expect(input.keys == [CaptureShortcut.captureText.name: unrelated])
     }
 
     @Test func launcherKeysYieldWhileInlineShortcutRecordingIsActive() {
@@ -592,6 +596,7 @@ struct CaptureLauncherTests {
             openSettings: {}, editShortcut: { _ in }, quit: {}
         )
         controller.launcherModel = model([.init(title: "Capture Area", shortcut: .captureArea) {}])
+        ShortcutTestKeyboard().connect(controller.launcherShortcutSession)
         controller.launcherShortcutSession.begin(.captureArea)
         defer { controller.launcherShortcutSession.stop() }
         #expect(!controller.handleLauncherKey(code: 125, modifiers: []))
@@ -617,16 +622,18 @@ struct CaptureLauncherTests {
         #expect(button.accessibilityHelp() == nil)
 
         // Update available.
-        controller.setUpdateVersion("1.2.3")
+        let version = "1.2.3"
+        let updateHelp = String(localized: "Update to Version \(version)…", bundle: .module)
+        controller.setUpdateVersion(version)
         #expect(button.toolTip == nil)
         #expect(button.accessibilityLabel() == appName)
-        #expect(button.accessibilityHelp() == String(localized: "Update to Version 1.2.3…", bundle: .module))
+        #expect(button.accessibilityHelp() == updateHelp)
 
         // Replay active alongside update, then without update.
         controller.setReplayActive(true)
         #expect(button.toolTip == nil)
         #expect(button.accessibilityLabel() == String(localized: "\(appName), Instant Replay on", bundle: .module))
-        #expect(button.accessibilityHelp() == String(localized: "Update to Version 1.2.3…", bundle: .module))
+        #expect(button.accessibilityHelp() == updateHelp)
 
         controller.setUpdateVersion(nil)
         #expect(button.toolTip == nil)
@@ -639,32 +646,34 @@ struct CaptureLauncherTests {
         #expect(button.accessibilityHelp() == nil)
 
         // Active recording and paused recording.
-        controller.showRecording(elapsed: "0:12", paused: false, stop: {})
+        let elapsed = "0:12"
+        controller.showRecording(elapsed: elapsed, paused: false, stop: {})
         #expect(button.toolTip == nil)
-        #expect(button.accessibilityLabel() == String(localized: "Stop Recording, 0:12", bundle: .module))
+        #expect(button.accessibilityLabel() == String(localized: "Stop Recording, \(elapsed)", bundle: .module))
         #expect(button.accessibilityHelp() == String(localized: "Click to stop recording, or right-click for options", bundle: .module))
 
-        controller.showRecording(elapsed: "0:12", paused: true, stop: {})
+        controller.showRecording(elapsed: elapsed, paused: true, stop: {})
         #expect(button.toolTip == nil)
-        #expect(button.accessibilityLabel() == String(localized: "Recording controls, paused at 0:12", bundle: .module))
+        #expect(button.accessibilityLabel() == String(localized: "Recording controls, paused at \(elapsed)", bundle: .module))
         #expect(button.accessibilityHelp() == String(localized: "Recording paused — click for options", bundle: .module))
 
         // Post-recording progress clears recording accessibility help and never sets a native tooltip.
         controller.showProgress(.makingGIF(0.42))
         #expect(button.toolTip == nil)
-        #expect(button.accessibilityLabel() == String(localized: "Making the GIF, 42 percent", bundle: .module))
+        #expect(button.accessibilityLabel() == String(localized: "Making the GIF, \(42) percent", bundle: .module))
         #expect(button.accessibilityHelp() == nil)
 
         controller.showProgress(.exportingStudio(0.75))
         #expect(button.toolTip == nil)
-        #expect(button.accessibilityLabel() == String(localized: "Exporting the Studio movie, 75 percent", bundle: .module))
+        #expect(button.accessibilityLabel() == String(localized: "Exporting the Studio movie, \(75) percent", bundle: .module))
         #expect(button.accessibilityHelp() == nil)
 
         // Ending recording restores idle accessibility and keeps toolTip nil.
-        controller.setUpdateVersion("2.0.0")
+        let newerVersion = "2.0.0"
+        controller.setUpdateVersion(newerVersion)
         controller.endRecording()
         #expect(button.toolTip == nil)
         #expect(button.accessibilityLabel() == appName)
-        #expect(button.accessibilityHelp() == String(localized: "Update to Version 2.0.0…", bundle: .module))
+        #expect(button.accessibilityHelp() == String(localized: "Update to Version \(newerVersion)…", bundle: .module))
     }
 }

@@ -11,7 +11,6 @@ import OMSUI
 import OSLog
 import UniformTypeIdentifiers
 
-/// The menu bar icon and its menu.
 extension CompositionRoot {
     /// The menu bar icon and its menu: the captures, the tools, the pictures to open or pin, the history, and the app.
     func makeStatusItem() -> StatusItemController {
@@ -26,6 +25,16 @@ extension CompositionRoot {
         ) { [weak self] in
             self?.handle(.togglePins, from: .menu)
         }
+        let streamControl = StatusItemController.Entry(
+            title: String(localized: "Stop Streaming"), systemImage: "stop.circle",
+            currentTitle: { [weak self] in
+                self?.liveStudio?.model.isPreparingStream == true
+                    ? String(localized: "Cancel Stream Start") : String(localized: "Stop Streaming")
+            },
+            isHidden: { [weak self] in self?.liveStudio?.model.canStopStream != true },
+            isActiveStatus: { [weak self] in self?.liveStudio?.model.canStopStream == true },
+            immediate: true
+        ) { [weak self] in self?.liveStudio?.model.endStream() }
         let captureEntries: [StatusItemController.Entry] = [
             .init(title: String(localized: "All-In-One"), systemImage: "camera.viewfinder", shortcut: .allInOne) { [weak self] in self?.handle(.allInOne, from: .menu) },
             .init(title: String(localized: "Capture Area"), systemImage: "rectangle.dashed", shortcut: .captureArea) { [weak self] in self?.handle(.captureArea, from: .menu) },
@@ -43,7 +52,8 @@ extension CompositionRoot {
                 currentTitle: { [weak self] in
                     self?.captures.isSelfTimerRunning == true ? String(localized: "Cancel Self-Timer") : String(localized: "Self-Timer")
                 },
-                isActiveStatus: { [weak self] in self?.captures.isSelfTimerRunning == true }
+                isActiveStatus: { [weak self] in self?.captures.isSelfTimerRunning == true },
+                activeRequestID: { [weak self] in self?.captures.selfTimerRequestID }
             ) { [weak self] in
                 self?.handle(.selfTimer, from: .menu)
             },
@@ -52,7 +62,8 @@ extension CompositionRoot {
                 systemImage: "arrow.up.and.down.text.horizontal",
                 shortcut: .scrollingCapture,
                 currentTitle: { [weak self] in self?.scrolling.menuTitle ?? String(localized: "Scrolling Capture") },
-                isActiveStatus: { [weak self] in self?.scrolling.isCapturing == true }
+                isActiveStatus: { [weak self] in self?.scrolling.isCapturing == true },
+                activeRequestID: { [weak self] in self?.scrolling.activeRequestID }
             ) { [weak self] in
                 self?.handle(.scrollingCapture, from: .menu)
             },
@@ -60,12 +71,25 @@ extension CompositionRoot {
                 title: String(localized: "Cancel Scrolling Capture"),
                 systemImage: "xmark.circle",
                 currentTitle: { [weak self] in self?.scrolling.cancelMenuTitle ?? String(localized: "Cancel Scrolling Capture") },
-                isHidden: { [weak self] in self?.scrolling.isCapturing != true }
+                isHidden: { [weak self] in self?.scrolling.isCapturing != true },
+                activeRequestID: { [weak self] in self?.scrolling.activeRequestID }
             ) { [weak self] in
                 self?.scrolling.requestCancel()
             },
             recordScreenEntry(),
             recordAudioEntry(),
+            .init(
+                id: "liveProduction", title: String(localized: "Live Production…"), systemImage: "video.badge.waveform",
+                currentDetail: { [weak self] in
+                    guard let model = self?.liveStudio?.model, model.streamSession != nil else { return nil }
+                    return model.streamStatusTitle
+                },
+                isActiveStatus: { [weak self] in
+                    guard let model = self?.liveStudio?.model else { return false }
+                    return model.active || model.streamSession != nil
+                }
+            ) { [weak self] in self?.presentLiveStudio() },
+            streamControl,
             // While a Studio movie is exported after its window closed, it can be stopped from here.
             .init(
                 title: String(localized: "Cancel Studio Export"),
@@ -171,7 +195,7 @@ extension CompositionRoot {
                         title: String(localized: "Close All Pins"),
                         isEnabled: { [weak self] in !(self?.pins.isEmpty ?? true) }
                     ) { [weak self] in
-                        self?.pins.closeAll()
+                        self?.pins.requestCloseAll()
                     },
                 ]
             },
@@ -190,7 +214,6 @@ extension CompositionRoot {
         ]
         let statusItem = StatusItemController(
             captureEntries: captureEntries + replayEntries() + textCaptureEntries(),
-            // The status menu holds these in Tools; the launcher lists them.
             toolEntries: toolEntries,
             imageEntries: imageEntries,
             pinEntries: pinEntries,
@@ -199,7 +222,7 @@ extension CompositionRoot {
                     title: String(localized: "Annotate Latest Capture"),
                     systemImage: "pencil.tip.crop.circle",
                     shortcut: .annotateLatestCapture,
-                    isEnabled: { [weak self] in self?.history.latestScreenshot() != nil }
+                    isEnabled: { [weak self] in self?.history.hasScreenshot() == true }
                 ) { [weak self] in self?.handle(.annotateLatestCapture, from: .menu) },
                 .init(title: String(localized: "Capture History…"), systemImage: "clock.arrow.circlepath", shortcut: .openHistory) { [weak self] in
                     self?.usedFromMenu("openHistory")
@@ -215,6 +238,19 @@ extension CompositionRoot {
                 },
             ],
             priorityEntries: [
+                .init(
+                    title: String(localized: "Unsaved Screenshots…"), systemImage: "photo.badge.exclamationmark",
+                    isHidden: { [weak self] in self?.files.recovery.hasPending != true }
+                ) { [weak self] in self?.files.recovery.showPending() },
+                .init(
+                    title: String(localized: "Undo Capture Deletion"), systemImage: "arrow.uturn.backward",
+                    isHidden: { [weak self] in self?.captureUndo.canUndo != true }
+                ) { [weak self] in _ = self?.captureUndo.undoLast() },
+                .init(
+                    id: "liveTranslationControls", title: String(localized: "Live Translate Controls"), systemImage: "slider.horizontal.3",
+                    isHidden: { [weak self] in self?.isLiveTranslationActive != true || self?.liveTranslation.canShowControls != true },
+                    children: { [weak self] in self?.liveTranslation.controlEntries() ?? [] }
+                ),
                 .init(title: String(localized: "Check for Updates…"), systemImage: "arrow.down.circle.fill",
                       isEnabled: { [weak self] in self?.updates?.status.canCheck ?? false },
                       currentTitle: { [weak self] in self?.updates?.menuTitle ?? "" },
@@ -250,6 +286,7 @@ extension CompositionRoot {
             quit: { NSApp.terminate(nil) },
             debugEntries: debugMenuEntries()
         )
+        statusItem.streamControl = streamControl
         statusItem.onDrop = { [weak self] pasteboard in
             self?.usedFromMenu("captureText")
             return self?.textCapture.openPanel(from: pasteboard, source: String(localized: "Dropped Image")) ?? false
@@ -269,7 +306,7 @@ extension CompositionRoot {
                 .init(
                     title: String(localized: "Capture Previous Area"),
                     shortcut: .capturePreviousArea,
-                    isEnabled: { [weak self] in self?.captures.lastRecalledArea != nil }
+                    isEnabled: { [weak self] in self?.captures.previousAreaTarget != nil }
                 ) { [weak self] in
                     self?.handle(.capturePreviousArea, from: .menu)
                 },
@@ -279,13 +316,13 @@ extension CompositionRoot {
                 .init(
                     title: String(localized: "Capture Area and Upload"),
                     shortcut: .captureAreaAndUpload,
-                    isHidden: { [weak self] in self?.uploads.destinations.menu.isHidden != false }
+                    isHidden: { [weak self] in self?.uploads.canUpload != true }
                 ) { [weak self] in self?.handle(.captureAreaAndUpload, from: .menu) },
             ]
         }
     }
 
-    private func customShortcutsEntry() -> StatusItemController.Entry {
+    func customShortcutsEntry() -> StatusItemController.Entry {
         .init(
             id: "customShortcuts",
             title: String(localized: "Custom Shortcuts"),
@@ -293,20 +330,41 @@ extension CompositionRoot {
             isHidden: { [weak self] in self?.customShortcuts.shortcuts.isEmpty != false }
         ) { [weak self] in
             guard let self else { return [] }
-            return self.customShortcuts.shortcuts.map { preset in
-                StatusItemController.Entry(
-                    title: preset.displayTitle,
-                    systemImage: preset.mode.symbolName,
-                    shortcutName: preset.keyboardShortcutName,
-                    isEnabled: { [weak self] in
-                        guard let self else { return false }
-                        let canUpload = uploads.canUpload
-                        return canUpload || !preset.resolved(with: settings, hasUploadDestination: canUpload).explicitlyUploads
-                    }
-                ) { [weak self] in
-                    self?.handleCustomShortcut(id: preset.id, from: .menu)
-                }
-            }
+            return customShortcuts.shortcuts.map { customShortcutEntry($0) }
+        }
+    }
+
+    private func activeRequest(for mode: CustomCaptureShortcut.Mode) -> (id: UUID, action: String)? {
+        switch mode {
+        case .scrolling:
+            scrolling.activeRequestID.map { ($0, scrolling.menuTitle) }
+        case .selfTimer:
+            captures.selfTimerRequestID.map { ($0, String(localized: "Cancel Self-Timer")) }
+        default:
+            nil
+        }
+    }
+
+    /// A submenu is built once per opening. Hold the requested action and the
+    /// preset together through native menu tracking and deferred dispatch.
+    private func customShortcutEntry(_ preset: CustomCaptureShortcut) -> StatusItemController.Entry {
+        let request = activeRequest(for: preset.mode)
+        let isEnabled = { [weak self] in
+            guard let self, customShortcuts.shortcut(id: preset.id) == preset,
+                  activeRequest(for: preset.mode)?.id == request?.id else { return false }
+            if request != nil { return true }
+            let canUpload = uploads.canUpload
+            return canUpload || !preset.resolved(with: settings, hasUploadDestination: canUpload).explicitlyUploads
+        }
+        return .init(
+            title: request?.action ?? preset.displayTitle,
+            systemImage: preset.mode.symbolName,
+            shortcutName: preset.keyboardShortcutName,
+            isEnabled: isEnabled,
+            currentDetail: { request == nil ? nil : preset.displayTitle }
+        ) { [weak self] in
+            guard isEnabled() else { return }
+            self?.handleCustomShortcut(id: preset.id, from: .menu)
         }
     }
 

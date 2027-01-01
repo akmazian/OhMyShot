@@ -24,13 +24,30 @@ final class OverlayView: NSView {
     private(set) var mode: Mode = .area
     private(set) var windows: [WindowTarget] = []
     private var windowPress: (target: WindowTarget?, element: CGRect?)?
+    /// Window mode tints the window under the pointer, and gives it an edge instead once it is clicked: while the button
+    /// is down on it, and after, while its pixels are waited for.
+    var showsWindowEdge: Bool { awaitsAnnotation || (windowPress != nil && windowPress?.target == hoveredWindow) }
     private(set) var hoveredWindow: WindowTarget? {
         didSet { if hoveredWindow != oldValue { leaveElements() } }
     }
     private(set) var selectedWindows: [WindowTarget] = []
     /// The window All-In-One highlights under the pointer before anything is chosen, when it is on this display: drawn
     /// as window mode draws its window, until a drag makes a selection.
-    private(set) var highlightedWindow: OverlayController.HoveredWindow?
+    private(set) var highlightedWindow: OverlayController.HoveredWindow? {
+        didSet { if highlightedWindow?.window != oldValue?.window { leaveElements() } }
+    }
+    /// An area being chosen snaps to the part of the highlighted window under the pointer (Settings › Capture).
+    private(set) var snapsToElements = false
+    /// The highlight came from the pointer: a window Tab went to is taken whole.
+    private var followsElements = true
+    /// The wheel chose how far in to go, which holds while the pointer stays on that part.
+    private var steppedElements = false
+    private var shiftHeld = false
+    /// The smallest side, in points, of a part picked without the wheel: past a line of text (16) and its glyphs and
+    /// icons, up to a button or a list row (20 and more). The wheel still goes into the smaller ones.
+    static let snapSide: CGFloat = 20
+    /// The least time between two reads of an app as the pointer moves.
+    static let elementReadSpacing = Duration.milliseconds(30)
     /// Every display, for turning points between AppKit's space and the one Accessibility uses.
     var displayLayout = DisplayLayout(displays: [])
 
@@ -39,7 +56,8 @@ final class OverlayView: NSView {
     /// left of a trackpad's travel toward the next step.
     private var elementDepth = 0
     private var elementChain: [WindowElement] = []
-    private var elementLookup: Task<Void, Never>?
+    private var elementPoint: CGPoint?
+    private(set) var elementLookup: Task<Void, Never>?
     private var wheelTravel: CGFloat = 0
     /// Trackpad travel, in points, for one step in or out.
     static let wheelStep: CGFloat = 24
@@ -53,6 +71,24 @@ final class OverlayView: NSView {
     var pickedElement: WindowElement? {
         guard elementDepth > 0, elementDepth <= elementChain.count else { return nil }
         return elementChain[elementChain.count - elementDepth]
+    }
+    /// Every display accepts the same adjustment shortcuts, even after keyboard focus moves.
+    enum AdjustmentState { case none, holding, kept }
+    var adjustmentState = AdjustmentState.none {
+        didSet { if oldValue != adjustmentState && !isResetting { updateHelp() } }
+    }
+    /// What is highlighted at the size Shift, Option, or Command gave it, in its place; nil until one is held.
+    var adjusted: CGRect? {
+        didSet { if adjusted != oldValue { withoutAnimation { updateSelectionLayers() } } }
+    }
+    /// The pointer is a hand carrying the highlight, the system's own, so the crosshair and magnifier go.
+    var showsHand = false
+    /// The part a click would take while an area is chosen; nil for the whole window, as with windows chosen with
+    /// Shift, or about to be in All-In-One.
+    var snappedElement: WindowElement? {
+        guard mode == .area, highlightedWindow != nil, selectedWindows.isEmpty, !(canAddWindows && shiftHeld) else { return nil }
+        if let adjusted { return WindowElement(frame: adjusted, name: nil) }
+        return pickedElement
     }
     /// The controller's selection, of which this display draws its part.
     private(set) var selection: SelectionModel
@@ -68,8 +104,22 @@ final class OverlayView: NSView {
     /// begins, the actual-size lens stays out of the way, the crosshair staying, until a click with no drag
     /// leaves no selection or a new capture session resets the view.
     private var hasStartedAreaSelection = false
-    private var captureLoupeStyle: CaptureLoupeStyle = .magnified
+    private var chosenLoupeStyle: CaptureLoupeStyle = .magnified
+    private var captureLoupeStyle: CaptureLoupeStyle {
+        magnifierHeld ? .square : purpose.loupeStyle(
+            chosenLoupeStyle, withCommand: chosenLoupeLook.withCommand, guideLines: guideLinesShow, commandHeld: commandHeld
+        )
+    }
+    private var chosenLoupeLook = CaptureLoupeLook()
+    private var loupeLook: CaptureLoupeLook { purpose == .color ? CaptureLoupeLook() : chosenLoupeLook }
     private var captureLoupeSize: CaptureLoupeSize = .small
+    private(set) var guideLinesShow: CaptureGuideLines = .off
+    private var commandHeld = false
+    /// Z is held: a square lens on the pointer, whatever the magnifier the rest of the time, the screen's dimming in it and
+    /// the system's crosshair over it.
+    private(set) var magnifierHeld = false
+    /// The key that brought it, by its place on the keyboard: its release may come with other modifiers.
+    var magnifierKey: UInt16?
     /// Set by `simulate`, so the real (hidden) pointer cannot move a scripted render.
     private var isSimulated = false
     /// In-place annotation has the display: its interface takes the input and draws the selection.
@@ -78,8 +128,21 @@ final class OverlayView: NSView {
     private(set) var awaitsAnnotation = false
     /// An All-In-One session: its modes on the bar, its letter keys.
     private(set) var isAllInOne = false
-    /// Whether the selection's edges snap to text, which the help then says.
-    private(set) var snapsToText = false
+    private var sessionSnapsToText = false
+    var snapsToText: Bool {
+        sessionSnapsToText && OverlayController.allowsTextSnap(whileChoosing: delegate?.allInOneMode)
+    }
+
+    var canAddWindows: Bool {
+        switch mode {
+        case .area: isAllInOne && !toolbar.areaOnly && purpose == .screenshot && delegate?.allInOneMode == nil
+        case .window: purpose.choosesSeveralWindows && !selectsLiveTranslation
+        }
+    }
+
+    var canPickWindowElement: Bool {
+        mode == .window && !isAnnotating && purpose.takesPicture && selectedWindows.isEmpty
+    }
     private(set) var increasedContrast = false
 
     private let backdrop = CALayer()
@@ -87,6 +150,8 @@ final class OverlayView: NSView {
     let room = CAShapeLayer()
     let outline = CAShapeLayer()
     let border = CAShapeLayer()
+    /// Window mode's highlight: the whole window under the pointer in the accent.
+    let windowTint = CAShapeLayer()
     /// The highlighted window's edge where windows in front of it cover it: white dashes over dark ones, as `border`
     /// lies over `outline`.
     let occludedWindowOutline = CAShapeLayer()
@@ -126,8 +191,16 @@ final class OverlayView: NSView {
     private let loupeShadow = CAShapeLayer()
     private let loupe = CALayer()
     private let loupeImage = CALayer()
+    /// The screen's dimming inside the lens Z brings, its edge lined, so what will be captured is told from what will not.
+    private let loupeRoom = CAShapeLayer()
     private let loupeGrid = CAShapeLayer()
+    /// The square lens's cross, clear at the target pixel.
+    private let loupeCross = CAShapeLayer()
+    /// The lines through the pointer, twice the display's size around it, so following it only moves the layer.
+    private let guideLines = CALayer()
     private let loupeCenter = CAShapeLayer()
+    /// Where the lens Z brings has its middle.
+    private var loupeEdge: CGPoint?
     private var showsEdgeReticle = false
     /// An opposite-color outline keeps the adaptive center cell visible over neighboring pixels.
     private let loupeCenterOutline = CAShapeLayer()
@@ -139,11 +212,11 @@ final class OverlayView: NSView {
     let selfTimerBar = SelfTimerDelayBar()
     /// Active Self-Timer delay for this session (seconds), or nil when the session is not a Self-Timer capture.
     private(set) var selfTimerDelay: Int?
-    private var showsSelfTimerBar = false
     /// Copying text gets a lighter overlay than a screenshot: no dimming, no magnifier or readings, the
     /// system crosshair, and a selection drawn like selected text.
     private(set) var purpose: OverlayController.Purpose = .screenshot
     private(set) var selectsLiveTranslation = false
+    private(set) var selectsContrastColor = false
     /// The notation picked colors are copied in, which the magnifier's reading shows while picking.
     private(set) var colorFormat: ColorFormat = .hex
     /// The ruler, while measuring.
@@ -187,11 +260,13 @@ final class OverlayView: NSView {
     /// (Customize Toolbar…); a mode left out keeps its letter.
     func reset(
         pointer globalPointer: CGPoint, mode: Mode, windows: [WindowTarget], showsToolbar: Bool, showsPointer: Bool = true,
-        purpose: OverlayController.Purpose = .screenshot, selectsLiveTranslation: Bool = false, colorFormat: ColorFormat = .hex,
-        captureLoupeStyle: CaptureLoupeStyle = .magnified, captureLoupeSize: CaptureLoupeSize = .small, measureUnit: MeasureUnit = .points,
+        purpose: OverlayController.Purpose = .screenshot, selectsLiveTranslation: Bool = false,
+        selectsContrastColor: Bool = false, colorFormat: ColorFormat = .hex,
+        captureLoupeStyle: CaptureLoupeStyle = .magnified, captureLoupeSize: CaptureLoupeSize = .small,
+        captureLoupeLook: CaptureLoupeLook = CaptureLoupeLook(), measureUnit: MeasureUnit = .points,
         measureTolerance: MeasureTolerance = .medium, measureSnapsToContent: Bool = true,
         allInOne: Bool = false, modes: ItemLayout = ItemLayout(), snapsToText: Bool = false, selfTimerDelay: Int? = nil,
-        shortcutHints: ShortcutHints = .off
+        guideLines: CaptureGuideLines = .off, shortcutHints: ShortcutHints = .off, snapsToElements: Bool = false
     ) {
         isResetting = true
         self.shortcutHints = shortcutHints
@@ -200,13 +275,13 @@ final class OverlayView: NSView {
         setupPointer = nil
         withoutAnimation { shortcutPanel.layer.isHidden = true }
         clearTransientContent()
-        self.mode = mode
-        self.windows = windows
-        windowPress = nil
-        hoveredWindow = nil
-        selectedWindows = []
-        highlightedWindow = nil
-        selection.reset()
+        self.snapsToElements = snapsToElements && purpose.snapsToElements
+        resetSelection(mode: mode, windows: windows)
+        shiftHeld = false
+        commandHeld = false
+        magnifierHeld = false
+        magnifierKey = nil
+        guideLinesShow = guideLines
         hasStartedAreaSelection = false
         showsReading = false
         isSimulated = false
@@ -217,12 +292,14 @@ final class OverlayView: NSView {
         increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         self.purpose = purpose
         self.selectsLiveTranslation = purpose == .text && selectsLiveTranslation
-        self.captureLoupeStyle = captureLoupeStyle
+        self.selectsContrastColor = purpose == .color && selectsContrastColor
+        chosenLoupeStyle = captureLoupeStyle
+        chosenLoupeLook = captureLoupeLook
         self.captureLoupeSize = captureLoupeSize
         self.colorFormat = colorFormat
         assert(!allInOne || purpose.mayBeAllInOne, "All-In-One is a screenshot's alone")
         isAllInOne = allInOne
-        self.snapsToText = snapsToText
+        sessionSnapsToText = snapsToText
         if purpose == .measure {
             setUpMeasure(unit: measureUnit, tolerance: measureTolerance, snapsToContent: measureSnapsToContent)
         } else {
@@ -234,24 +311,43 @@ final class OverlayView: NSView {
         updateHelp()
         putKeysAway()
         withoutAnimation {
-            layoutLoupe()
-            applyAppearance()
-            // The panels are reused: the edges in-place annotation hid come back with a new session, and a lens
-            // raised over its frame while an edge was dragged goes back under the bar.
-            border.isHidden = false
-            border.lineDashPattern = nil
-            snapEdges.isHidden = false
-            lockedOutline.isHidden = false
-            lockedBorder.isHidden = false
-            for layer in [loupeShadow, loupe, loupeRim, loupePill.layer] { layer.zPosition = 0 }
+            restoreSelectionLayers()
             backdrop.contents = nil
             loupeImage.contents = nil
             updateSelectionLayers()
             updatePointer(showsPointer && display.frame.contains(globalPointer) ? local(globalPointer) : nil)
-            updateHintPill()
         }
         isResetting = false
         refreshShortcuts(animated: false)
+    }
+
+    private func resetSelection(mode: Mode, windows: [WindowTarget]) {
+        self.mode = mode
+        self.windows = windows
+        windowPress = nil
+        hoveredWindow = nil
+        leaveElements()
+        selectedWindows = []
+        highlightedWindow = nil
+        adjusted = nil
+        showsHand = false
+        adjustmentState = .none
+        selection.reset()
+    }
+
+    // Reused panels must restore the edges hidden by annotation and lower its lens beneath the toolbar.
+    private func restoreSelectionLayers() {
+        layoutLoupe()
+        applyAppearance()
+        room.isHidden = !purpose.dimsScreen
+        outline.isHidden = !purpose.dimsScreen
+        windowTint.isHidden = false
+        border.isHidden = false
+        border.lineDashPattern = nil
+        snapEdges.isHidden = false
+        lockedOutline.isHidden = false
+        lockedBorder.isHidden = false
+        for layer in [loupeShadow, loupe, loupeRim, loupePill.layer] { layer.zPosition = 0 }
     }
 
     /// Measure's ruler, cleared, under the crosshair, with the measurements pinned on this display under it.
@@ -285,20 +381,11 @@ final class OverlayView: NSView {
         toolbar.markAreaOnly(false)
         toolbar.taking = purpose.barTaking
         toolbar.showModes(isAllInOne, layout: modes)
-        let takesW = purpose == .screenshot || purpose == .record
         toolbar.markPurpose(nil)
-        toolbar.usesWindowPreview(takesW, allInOne: isAllInOne)
+        toolbar.usesWindowPreview(opensWindowChooser, allInOne: isAllInOne)
         markSelection(window: false, areaOnly: toolbar.areaOnly)
-        let normalizedDelay = selfTimerDelay.map { max($0, 1) }
-        self.selfTimerDelay = normalizedDelay
-        showsSelfTimerBar = shown && normalizedDelay != nil
-        if let normalizedDelay {
-            selfTimerBar.configure(selected: normalizedDelay)
-        }
-        selfTimerBar.isHidden = !showsSelfTimerBar
-        selfTimerBar.alphaValue = 1
         layoutToolbar()
-        layoutSelfTimerBar()
+        configureSelfTimerBar(delay: selfTimerDelay)
     }
 
     /// Hands the view this display's captured frame, which the magnifier enlarges. In freeze mode the
@@ -309,7 +396,7 @@ final class OverlayView: NSView {
         withoutAnimation {
             backdrop.contents = frozen ? frame.image : nil
             loupeImage.contents = frame.image
-            updatePointer(pointer)
+            if !isAnnotating { updatePointer(pointer) }
         }
         // C takes a color once there is a frame, and a frame set up here fits its area to it with B.
         refreshShortcuts()
@@ -415,7 +502,7 @@ final class OverlayView: NSView {
         let frame = capturedFrame
         reset(
             pointer: globalPointer, mode: .area, windows: [], showsToolbar: false, purpose: .measure, colorFormat: colorFormat,
-            captureLoupeStyle: captureLoupeStyle, captureLoupeSize: captureLoupeSize, measureUnit: unit, measureTolerance: tolerance,
+            captureLoupeStyle: chosenLoupeStyle, captureLoupeSize: captureLoupeSize, measureUnit: unit, measureTolerance: tolerance,
             measureSnapsToContent: snapsToContent, shortcutHints: shortcutHints
         )
         if let frame { show(frame, frozen: true) }
@@ -427,22 +514,22 @@ final class OverlayView: NSView {
         let frame = capturedFrame
         reset(
             pointer: globalPointer, mode: .area, windows: [], showsToolbar: false, purpose: .color, colorFormat: colorFormat,
-            captureLoupeStyle: captureLoupeStyle, captureLoupeSize: captureLoupeSize, shortcutHints: shortcutHints
+            captureLoupeStyle: chosenLoupeStyle, captureLoupeSize: captureLoupeSize, shortcutHints: shortcutHints
         )
         if let frame { show(frame, frozen: true) }
     }
 
-    /// Shows or hides the temporary Self-Timer delay bar above All-In-One's mode bar.
-    func setSelfTimerBar(delay: Int?) {
-        let normalized = delay.map { max($0, 1) }
-        selfTimerDelay = normalized
-        showsSelfTimerBar = !toolbar.isHidden && normalized != nil
-        if let normalized {
-            selfTimerBar.configure(selected: normalized)
-        }
-        selfTimerBar.isHidden = !showsSelfTimerBar
+    private func configureSelfTimerBar(delay: Int?) {
+        selfTimerDelay = delay.map { max($0, 1) }
+        if let selfTimerDelay { selfTimerBar.configure(selected: selfTimerDelay) }
+        selfTimerBar.isHidden = toolbar.isHidden || selfTimerDelay == nil
         selfTimerBar.alphaValue = 1
         layoutSelfTimerBar()
+    }
+
+    /// Shows or hides the temporary Self-Timer delay bar above All-In-One's mode bar.
+    func setSelfTimerBar(delay: Int?) {
+        configureSelfTimerBar(delay: delay)
         updateHelp()
         withoutAnimation { updateHintPill() }
         window?.invalidateCursorRects(for: self)
@@ -451,32 +538,23 @@ final class OverlayView: NSView {
     /// Switches between dragging a region and clicking a window, keeping the pointer where it is.
     func switchMode(to mode: Mode, windows: [WindowTarget]) {
         transientContent.isHidden = mode != .area
-        self.mode = mode
-        self.windows = windows
-        windowPress = nil
-        hoveredWindow = nil
-        selectedWindows = []
-        highlightedWindow = nil
-        selection.reset()
+        resetSelection(mode: mode, windows: windows)
         isDraggingSelection = false
         markSelection(window: false, areaOnly: toolbar.areaOnly)
+        window?.invalidateCursorRects(for: self)
         updateHelp()
         withoutAnimation {
             updateSelectionLayers()
             updatePointer(pointer)
-            updateHintPill()
         }
     }
 
     /// Updates the color format shown in the magnifier reading (Tab in Pick Color mode).
-    func setColorFormat(_ format: ColorFormat) {
+    func setColorFormat(_ format: ColorFormat, announce: Bool = true) {
         guard colorFormat != format else { return }
         colorFormat = format
-        withoutAnimation {
-            updatePointer(pointer)
-            updateHintPill()
-        }
-        if purpose == .color { announceValue() }
+        withoutAnimation { updatePointer(pointer) }
+        if announce, purpose == .color, pointer != nil { announceValue() }
     }
 
     /// Updates the active temporary Self-Timer delay from the controller so every display stays in sync.
@@ -484,8 +562,10 @@ final class OverlayView: NSView {
         guard selfTimerDelay != nil else { return }
         let clamped = max(seconds, 1)
         selfTimerDelay = clamped
+        let previousCount = selfTimerBar.availableDelays.count
         selfTimerBar.select(clamped)
         layoutSelfTimerBar()
+        if selfTimerBar.availableDelays.count != previousCount { updateHelp() }
         window?.invalidateCursorRects(for: self)
     }
 
@@ -499,13 +579,15 @@ final class OverlayView: NSView {
         hoveredWindow = nil
         selectedWindows = []
         highlightedWindow = nil
+        adjusted = nil
+        showsHand = false
+        adjustmentState = .none
         leaveElements()
         measure?.clear()
         isAnnotating = false
         awaitsAnnotation = false
         isDraggingSelection = false
         selfTimerDelay = nil
-        showsSelfTimerBar = false
         selfTimerBar.isHidden = true
         setupPointer = nil
         putKeysAway()
@@ -544,8 +626,15 @@ final class OverlayView: NSView {
         return capturedFrame?.color(atPixel: pixel.x, pixel.y)
     }
 
+    private var showsPendingMeasurementKeys = false
+
     private func updateMeasureCrosshair() {
-        guard purpose == .measure, let measure, pointer != nil else { return }
+        guard purpose == .measure, let measure else { return }
+        if showsPendingMeasurementKeys != measure.isFindingEdges {
+            showsPendingMeasurementKeys = measure.isFindingEdges
+            refreshShortcuts()
+        }
+        guard pointer != nil else { return }
         setAccessibilityValue(measure.accessibilityValue)
         withoutAnimation {
             crosshair.isHidden = measure.showsLines
@@ -593,14 +682,9 @@ final class OverlayView: NSView {
         lockedBorder.path != nil && lockedOutline.path != nil
     }
 
-    /// Whether a separate hovered-window outline path is drawn on this display, for tests.
+    /// Whether a separate hovered window is tinted on this display, for tests.
     var debugHasHoveredWindowPath: Bool {
-        border.path != nil
-    }
-
-    /// Whether the hovered window border is dashed (indicating unlocked candidate while multi-selecting).
-    var debugHoveredBorderDashed: Bool {
-        border.lineDashPattern != nil
+        windowTint.path != nil
     }
 
     /// Visible bottom-center shortcut hint text and frame, for tests.
@@ -616,6 +700,8 @@ final class OverlayView: NSView {
         (loupeCenter.strokeColor, loupeCenterOutline.strokeColor, !loupeCenterOutline.isHidden)
     }
 
+    var debugGuideLines: CGPoint? { guideLines.isHidden ? nil : guideLines.position }
+
     var debugLoupeReticlePath: CGPath? { loupeCenter.path }
 
     var debugLoupeImageGeometry: (frame: CGRect, contentsRect: CGRect, gridVisible: Bool) {
@@ -623,6 +709,9 @@ final class OverlayView: NSView {
     }
 
     /// Whether the lens is raised over what was handed over, as it is while an edge is dragged.
+    /// The dimming in the lens Z brings.
+    var debugLoupeRoom: CGPath? { loupe.isHidden || loupeRoom.isHidden ? nil : loupeRoom.path }
+
     var debugLensRaised: Bool {
         [loupeShadow, loupe, loupeRim, loupePill.layer].allSatisfy { $0.zPosition > 0 }
     }
@@ -641,7 +730,7 @@ final class OverlayView: NSView {
 
     /// Copies the ruler's measurement as ⌘C does, for scripted checks.
     func debugCopyMeasurement() {
-        guard let text = measure?.measurement else { return }
+        guard canUseMeasurement(), let text = measure?.measurement else { return }
         delegate?.overlayView(self, didCopyMeasurement: text, ending: false)
         measure?.flashCopied()
     }
@@ -662,6 +751,8 @@ final class OverlayView: NSView {
     /// Hands the display to in-place annotation: the frozen screen stays; the selection, readings,
     /// crosshair, magnifier, and All-In-One bar go, since its interface draws its own.
     func enterAnnotation() {
+        magnifierKey = nil
+        holdMagnifier(false)
         isAnnotating = true
         awaitsAnnotation = false
         // A frame set up here lists its own keys, out of the pointer's way from where it was; in-place annotation's
@@ -672,29 +763,38 @@ final class OverlayView: NSView {
         toolbar.isHidden = true
         selfTimerBar.isHidden = true
         withoutAnimation {
-            for layer in [room, outline, border, snapEdges, lockedOutline, lockedBorder, crosshair, crosshairOutline, loupeShadow, loupe, loupeRim, hintPill.layer, sizePill.layer, loupePill.layer] {
+            showCoveredEdge(nil)
+            for layer in [room, windowTint, outline, border, snapEdges, lockedOutline, lockedBorder, guideLines, crosshair, crosshairOutline, loupeShadow, loupe, loupeRim, hintPill.layer, sizePill.layer, loupePill.layer] {
                 layer.isHidden = true
             }
             for badge in lockedBadges { badge.layer.isHidden = true }
         }
     }
 
-    /// Holds the display for in-place annotation about to begin (while the windows it marks up are taken): it shows
-    /// what it shows, but no selection is begun or changed meanwhile, the bars go as they will then, and Escape
-    /// cancels, as it will once marking up has begun.
+    /// Holds the display for pending window snapshots or a frozen area. Keep the selection
+    /// visible, block further edits and let Escape cancel while the requested pixels arrive.
     func awaitAnnotation() {
+        magnifierKey = nil
+        holdMagnifier(false)
         isAnnotating = true
         awaitsAnnotation = true
+        if showsSystemCrosshair { window?.invalidateCursorRects(for: self) }
         putKeysAway()
         refreshShortcuts()
         toolbar.isHidden = true
         selfTimerBar.isHidden = true
+        // Keep only the confirmed edges. The input aids would otherwise stay over the frozen area.
+        withoutAnimation {
+            for layer in [guideLines, crosshair, crosshairOutline, loupeShadow, loupe, loupeRim, loupePill.layer] {
+                layer.isHidden = true
+            }
+            updateSelectionLayers()
+        }
     }
 
     /// A secondary display shows only the portion of the confirmed window within its panel.
-    func showConfirmedWindowOutlines(_ frames: [CGRect]) {
-        let visible = frames.map { $0.intersection(display.frame) }.filter { !$0.isNull && !$0.isEmpty }
-        let path = Self.roundedWindowPath(visible.map(local))
+    func showConfirmedWindowOutlines(_ frames: [CGRect], radii: [CGFloat] = []) {
+        let path = Self.combinedPath(Self.windowPaths(frames, radii: radii, on: display))
         withoutAnimation {
             outline.path = path
             outline.isHidden = false
@@ -714,14 +814,7 @@ final class OverlayView: NSView {
         for subview in subviews where subview !== toolbar && subview !== selfTimerBar {
             subview.removeFromSuperview()
         }
-        self.mode = mode
-        self.windows = windows
-        windowPress = nil
-        hoveredWindow = nil
-        leaveElements()
-        selectedWindows = []
-        highlightedWindow = nil
-        selection.reset()
+        resetSelection(mode: mode, windows: windows)
         hasStartedAreaSelection = false
         showsReading = false
         isDraggingSelection = false
@@ -729,22 +822,14 @@ final class OverlayView: NSView {
         toolbar.isHidden = !showsToolbar
         toolbar.alphaValue = 1
         markSelection(window: false, areaOnly: toolbar.areaOnly)
-        showsSelfTimerBar = showsToolbar && selfTimerDelay != nil
-        selfTimerBar.isHidden = !showsSelfTimerBar
+        selfTimerBar.isHidden = toolbar.isHidden || selfTimerDelay == nil
         selfTimerBar.alphaValue = 1
         layoutToolbar()
         layoutSelfTimerBar()
         updateHelp()
         window?.invalidateCursorRects(for: self)
         withoutAnimation {
-            layoutLoupe()
-            applyAppearance()
-            border.isHidden = false
-            border.lineDashPattern = nil
-            snapEdges.isHidden = false
-            lockedOutline.isHidden = false
-            lockedBorder.isHidden = false
-            for layer in [loupeShadow, loupe, loupeRim, loupePill.layer] { layer.zPosition = 0 }
+            restoreSelectionLayers()
             updateSelectionLayers()
         }
         movePointer(to: globalPointer)
@@ -778,7 +863,8 @@ final class OverlayView: NSView {
                 updateHintPill()
                 placeShortcuts()
             }
-        } else {
+        } else if pointer != nil {
+            // Once the pointer has left this display it has no controls or layers to update here.
             withoutAnimation { updatePointer(nil) }
         }
     }
@@ -790,7 +876,7 @@ final class OverlayView: NSView {
     func showEdgeLoupe(at point: CGPoint?) {
         let layers: [CALayer] = [loupeShadow, loupe, loupeRim, loupePill.layer]
         withoutAnimation {
-            guard let point, isAnnotating, let frame = capturedFrame, backdrop.contents != nil else {
+            guard let point, isAnnotating, chosenLoupeStyle != .off, let frame = capturedFrame, backdrop.contents != nil else {
                 setEdgeReticle(visible: false)
                 for layer in layers {
                     layer.isHidden = true
@@ -805,23 +891,23 @@ final class OverlayView: NSView {
             loupeImage.opacity = 1
             loupe.backgroundColor = .white
             loupeShadow.fillColor = .white
-            loupeShadow.shadowOpacity = 0.28
+            loupeShadow.shadowOpacity = loupeLook.border.shadowOpacity
             let pixel = pixelCoordinate(at: point)
-            loupeImage.contentsRect = Self.contentsRect(around: pixel, in: frame.image)
+            loupeImage.contentsRect = contentsRect(around: pixel, in: frame.image)
             let color = frame.color(atPixel: pixel.x, pixel.y)
             setEdgeReticle(visible: true)
             updateLoupeCenter(for: color)
             loupePill.swatch = color?.cgColor
             let value = color.map { $0.string(in: colorFormat) }
             loupePill.text = value.map { "\(pixel.x), \(pixel.y)   \($0)" } ?? "\(pixel.x), \(pixel.y)"
-            let pillSize = loupePill.layer.bounds.size
-            loupePill.layer.frame.origin = CGPoint(x: center.x - pillSize.width / 2, y: center.y - loupeDiameter / 2 - pillSize.height - 8)
+            positionLoupeReading(at: point, lensCenter: center)
             // Above the frame and the dimming that what was handed over draws over the screen, as its views lie
             // over this view's own layers.
             for layer in layers {
                 layer.isHidden = false
                 layer.zPosition = 1
             }
+            loupePill.layer.isHidden = !loupeLook.showsReading
         }
     }
 
@@ -838,12 +924,25 @@ final class OverlayView: NSView {
 
     // MARK: Parts of a window
 
+    var canStepAreaElements: Bool {
+        guard mode == .area, let pid = wheelTarget?.pid else { return false }
+        return pid != getpid()
+    }
+
+    private var wheelTarget: WindowTarget? {
+        if mode == .window { return canPickWindowElement ? hoveredWindow : nil }
+        guard snapsToElements, followsElements, !isDraggingSelection, !isAnnotating,
+              adjustmentState == .none, selectedWindows.isEmpty else { return nil }
+        return highlightedWindow?.window
+    }
+
     /// In window mode, the wheel turned toward you goes into the part of the hovered window under the pointer, one
     /// level at a time (a panel, then the list in it, then a button), and turned away comes back out to the window. A
     /// click then takes that part as an area. The parts are read through Accessibility on the first turn in, for the
-    /// window and point at hand; with the permission off the reading says how to give it.
+    /// window and point at hand; with the permission off the reading says how to give it. While an area is chosen and
+    /// snaps to parts, the wheel steps through the highlighted window's, read already as the pointer moved.
     override func scrollWheel(with event: NSEvent) {
-        guard mode == .window, !isAnnotating, purpose.takesPicture, selectedWindows.isEmpty, let window = hoveredWindow, let pid = window.pid else {
+        guard let window = wheelTarget, let pid = window.pid, pid != getpid() else {
             return super.scrollWheel(with: event)
         }
         // Up (away from you, as the device moves) is out; a flick's momentum steps nothing.
@@ -860,14 +959,18 @@ final class OverlayView: NSView {
         let inward = -steps
         guard inward != 0 else { return }
         guard canReadElements() else {
+            leaveElements()
             showsElementHint = true
             withoutAnimation { updateSelectionLayers() }
             return
         }
-        if inward > 0, elementChain.isEmpty {
+        if inward > 0, elementChain.isEmpty || elementPoint != pointer {
+            // Scrolling into a group after moving within it must use the child at the new point.
+            if mode == .area, !steppedElements { return }
             lookUpElements(in: window, pid: pid, going: inward)
             return
         }
+        if inward < 0 { cancelElementLookup() }
         stepElements(by: inward)
     }
 
@@ -878,32 +981,124 @@ final class OverlayView: NSView {
         let layout = displayLayout
         let read = readElements
         elementLookup = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             let chain = await Task.detached(priority: .userInitiated) {
                 read(point, window.frame, pid, layout)
             }.value
             guard let self, !Task.isCancelled else { return }
             elementLookup = nil
-            guard hoveredWindow == window else { return }
-            elementChain = chain
-            stepElements(by: inward)
+            guard wheelTarget == window, self.pointer == pointer, canReadElements() else { return }
+            elementPoint = pointer
+            stepElements(by: inward, replacingWith: selectableElements(chain, at: point))
         }
     }
 
-    private func stepElements(by steps: Int) {
-        let depth = min(max(elementDepth + steps, 0), elementChain.count)
-        guard depth != elementDepth else { return }
-        elementDepth = depth
+    private func stepElements(by steps: Int, replacingWith chain: [WindowElement]? = nil) {
+        let previous = pickedElement
+        if let chain {
+            // A move inside the selected group keeps that group but can change every child beneath it.
+            elementChain = chain
+            if let previous, let index = chain.lastIndex(where: { $0.frame == previous.frame }) {
+                elementDepth = chain.count - index
+            } else {
+                elementDepth = 0
+            }
+        }
+        elementDepth = min(max(elementDepth + steps, 0), elementChain.count)
+        guard pickedElement != previous || showsElementHint else { return }
+        showsElementHint = false
+        steppedElements = mode == .area
         withoutAnimation { updateSelectionLayers() }
         announceValue()
     }
 
-    /// Back to the window itself, the parts read for another window or point forgotten.
-    private func leaveElements() {
+    // MARK: Snapping to parts
+
+    /// The window, app, and point to read parts for now; nil when there is nothing to read.
+    private var elementRequest: (window: WindowTarget, pid: pid_t, point: CGPoint)? {
+        // OhMyShot's own windows are never asked: Accessibility would answer them off the main thread.
+        guard mode == .area, let window = wheelTarget, let pid = window.pid, pid != getpid(),
+              let pointer, window.frame.contains(global(pointer)) else { return nil }
+        return (window, pid, global(pointer))
+    }
+
+    /// Coalesce pointer motion during an outstanding AX read. The next read starts at the latest point.
+    private func followElements() {
+        guard let request = elementRequest else { return }
+        guard canReadElements() else {
+            if !elementChain.isEmpty {
+                leaveElements()
+                withoutAnimation { updateSelectionLayers() }
+            }
+            return
+        }
+        if steppedElements, (pickedElement?.frame ?? request.window.frame).contains(request.point) { return }
+        steppedElements = false
+        guard elementLookup == nil, elementPoint != pointer else { return }
+        let layout = displayLayout, read = readElements
+        elementLookup = Task { [weak self] in
+            var last: CGPoint?
+            while let next = self?.elementRequest, next.point != last, self?.steppedElements == false {
+                guard !Task.isCancelled else { return }
+                last = next.point
+                let chain = await Task.detached(priority: .userInitiated) {
+                    read(next.point, next.window.frame, next.pid, layout)
+                }.value
+                guard !Task.isCancelled else { return }
+                self?.snap(to: chain, of: next.window, at: next.point)
+                try? await Task.sleep(for: Self.elementReadSpacing)
+                guard !Task.isCancelled else { return }
+            }
+            self?.elementLookup = nil
+        }
+    }
+
+    /// A setup bar needs at least its minimum area. Never offer a part that cannot be confirmed.
+    private func selectableElements(_ chain: [WindowElement], at point: CGPoint) -> [WindowElement] {
+        // Window mode can still lead to All-In-One's frame. Skip only the parts that
+        // its setup would reject, keeping small window parts for ordinary screenshots.
+        let minimum = max(mode == .area ? 8 : 0, delegate?.minimumKeyboardAreaSide(for: self) ?? 0)
+        return chain.filter {
+            let visible = $0.frame.intersection(display.frame)
+            return visible.contains(point) && min(visible.width, visible.height) >= minimum
+        }
+    }
+
+    private func snap(to chain: [WindowElement], of window: WindowTarget, at point: CGPoint) {
+        guard let now = elementRequest, now.window == window, now.point == point,
+              !steppedElements, canReadElements() else { return }
+        let before = pickedElement
+        elementPoint = pointer
+        elementChain = selectableElements(chain, at: point)
+        elementDepth = elementChain.firstIndex { min($0.frame.width, $0.frame.height) >= Self.snapSide }
+            .map { elementChain.count - $0 } ?? 0
+        let needsRedraw = pickedElement != before || showsElementHint
+        showsElementHint = false
+        if needsRedraw { withoutAnimation { updateSelectionLayers() } }
+    }
+
+    /// The part of `window` a press at `point` takes, for a click to frame; nil for the whole window. Where the
+    /// pointer has left the drawn part and the next is still being read, what holds that part is taken, and drawn.
+    func pressElement(of window: WindowTarget, at point: CGPoint) -> CGRect? {
+        guard highlightedWindow?.window == window, snappedElement != nil else { return nil }
+        while let element = pickedElement, !element.frame.contains(point) { elementDepth -= 1 }
+        withoutAnimation { updateSelectionLayers() }
+        return snappedElement?.frame
+    }
+
+    private func cancelElementLookup() {
         elementLookup?.cancel()
         elementLookup = nil
+    }
+
+    /// Back to the window itself, the parts read for another window or point forgotten.
+    private func leaveElements() {
+        cancelElementLookup()
+        elementPoint = nil
         elementChain = []
         elementDepth = 0
         wheelTravel = 0
+        steppedElements = false
         showsElementHint = false
     }
 
@@ -916,14 +1111,14 @@ final class OverlayView: NSView {
 
     func show(selection: SelectionModel, showsReading: Bool, isDragging: Bool) {
         let keysBefore = (isDraggingSelection, isKeyboardFraming)
+        let wasNative = showsSystemCrosshair
+        let hadSelection = hasStartedAreaSelection
         self.selection = selection
         self.showsReading = showsReading
         self.isDraggingSelection = isDragging
-        let hidesPicker = usesCenteredPicker && !hasStartedAreaSelection && (isDragging || selection.rect != nil)
-        // A click with no drag leaves no selection: the lens comes back, so the hidden pointer is never lost.
-        let restoresPicker = usesCenteredPicker && hasStartedAreaSelection && !isDragging && selection.rect == nil
-        if hidesPicker { hasStartedAreaSelection = true }
-        if restoresPicker { hasStartedAreaSelection = false }
+        // Track the press independently of the current lens. Command can switch styles mid-drag.
+        hasStartedAreaSelection = isDragging || selection.rect != nil
+        let pickerChanged = usesCenteredPicker && hadSelection != hasStartedAreaSelection
         let toolbarAlpha: CGFloat = isDragging && selection.rect != nil ? 0 : 1
         let selfTimerAlpha: CGFloat = isDragging ? 0 : 1
         // The bars fading or coming back under the pointer hand the pointer between the arrow and the crosshair.
@@ -931,15 +1126,17 @@ final class OverlayView: NSView {
             || (!selfTimerBar.isHidden && selfTimerBar.alphaValue != selfTimerAlpha)
         if !toolbar.isHidden { toolbar.alphaValue = toolbarAlpha }
         if !selfTimerBar.isHidden { selfTimerBar.alphaValue = selfTimerAlpha }
+        let cursorChanged = wasNative != showsSystemCrosshair
+        if cursorChanged { window?.invalidateCursorRects(for: self) }
         withoutAnimation {
             updateSelectionLayers()
-            if hidesPicker || restoresPicker || toolbarFades { updatePointer(pointer) }
+            if pickerChanged || toolbarFades || cursorChanged { updatePointer(pointer) }
             updateHintPill()
         }
         // A drag, and the keyboard's frame, have keys of their own; as the selection grows, the panel only keeps off it.
         if keysBefore == (isDraggingSelection, isKeyboardFraming) {
             placeShortcuts()
-        } else if purpose.takesPicture {
+        } else if purpose.takesPicture || snapsToElements {
             updateHelp()
         } else {
             refreshShortcuts()
@@ -950,6 +1147,7 @@ final class OverlayView: NSView {
     /// don't: the bar would cover them, and the pointer would be nowhere to be seen.
     func wantsSystemCursor(at globalPoint: CGPoint) -> Bool {
         guard !isAnnotating else { return false }
+        if showsHand { return true }
         let point = local(globalPoint)
         if !toolbar.isHidden && toolbar.alphaValue > 0 && toolbar.frame.contains(point) { return true }
         if !selfTimerBar.isHidden && selfTimerBar.alphaValue > 0 && selfTimerBar.frame.contains(point) { return true }
@@ -960,7 +1158,7 @@ final class OverlayView: NSView {
     /// magnifier with its reading.
     var shortcutContent: [CGRect] {
         var rects = [sizePill.layer, loupe, loupePill.layer].filter { !$0.isHidden }.map(\.frame)
-        if mode == .area, let rect = selection.rect?.intersection(display.frame), !rect.isNull, !rect.isEmpty {
+        if mode == .area, let rect = (adjusted ?? selection.rect)?.intersection(display.frame), !rect.isNull, !rect.isEmpty {
             rects.append(local(rect))
         }
         return rects
@@ -996,10 +1194,21 @@ final class OverlayView: NSView {
         departingSubview = nil
     }
 
-    /// Copying text keeps the system crosshair; a screenshot draws its own crosshair and magnifier.
+    /// The system cursor stays responsive during first-frame rendering. A centered lens marks its
+    /// own target. A mouse drag nudged with the keyboard needs a drawn crosshair at the offset corner.
+    var tracksSystemPointer = false
+    var showsSystemCrosshair: Bool {
+        if purpose == .text { return true }
+        guard mode == .area else { return false }
+        if isDraggingSelection, selection.isNudged, !selection.usesKeyboard { return false }
+        if magnifierHeld || purpose.showsSystemCrosshair(with: captureLoupeStyle) { return true }
+        guard tracksSystemPointer, purpose.takesPicture, loupeLook.position == .beside else { return false }
+        return captureLoupeStyle == .magnified || captureLoupeStyle == .square
+    }
+
     override func resetCursorRects() {
         super.resetCursorRects()
-        if purpose == .text { addCursorRect(bounds, cursor: .crosshair) }
+        if showsSystemCrosshair, !isAnnotating { addCursorRect(bounds, cursor: .crosshair) }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1025,16 +1234,17 @@ final class OverlayView: NSView {
     // Pointer moves go to the controller, which passes them to every display: the key panel hears moves
     // over other displays too, and drawing them here left a stray magnifier at this display's edge.
     override func mouseMoved(with event: NSEvent) {
-        if purpose == .text { NSCursor.crosshair.set() }
+        if showsSystemCrosshair, !isAnnotating, !showsHand,
+           !wantsSystemCursor(at: global(convert(event.locationInWindow, from: nil))) { NSCursor.crosshair.set() }
         guard !isSimulated, !isAnnotating, !isKeyboardFraming else { return }
+        delegate?.overlayView(self, didSeeShiftHeld: event.modifierFlags.contains(.shift))
+        delegate?.overlayView(self, didSeeCommandHeld: event.modifierFlags.contains(.command))
         delegate?.overlayView(self, didMovePointerTo: global(convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseEntered(with event: NSEvent) {
         // Cursor rects only work in the key panel; on other displays the crosshair is set here.
-        if purpose == .text { NSCursor.crosshair.set() }
-        guard !isSimulated, !isAnnotating, !isKeyboardFraming else { return }
-        delegate?.overlayView(self, didMovePointerTo: global(convert(event.locationInWindow, from: nil)))
+        mouseMoved(with: event)
     }
 
     /// The text selection's edge: 1 pt, or 2 pt with Increase Contrast so it holds over blue content.
@@ -1056,6 +1266,7 @@ final class OverlayView: NSView {
         if mode == .window {
             // Alpha can resolve before mouse-up. Keep the target the user saw when pressing.
             windowPress = (hoveredWindow, pickedElement?.frame)
+            withoutAnimation { updateSelectionLayers() }
             return
         }
         let point = convert(event.locationInWindow, from: nil)
@@ -1103,14 +1314,7 @@ final class OverlayView: NSView {
     }
 
     private func toggleSelectedWindow(_ window: WindowTarget) {
-        if let index = selectedWindows.firstIndex(of: window) {
-            selectedWindows.remove(at: index)
-        } else {
-            selectedWindows.append(window)
-        }
-        if !selectedWindows.isEmpty { leaveElements() }
-        withoutAnimation { updateSelectionLayers() }
-        refreshShortcuts()
+        setSelectedWindows(OverlayController.toggledWindow(window, in: selectedWindows))
         announceValue()
         delegate?.overlayView(self, didChangeSelectedWindows: selectedWindows)
     }
@@ -1120,26 +1324,11 @@ final class OverlayView: NSView {
         if mode == .window {
             let press = windowPress ?? (hoveredWindow, pickedElement?.frame)
             windowPress = nil
-            let allowsMultiple = purpose.choosesSeveralWindows && !selectsLiveTranslation
-            if allowsMultiple, event.modifierFlags.contains(.shift), let target = press.target {
+            if canAddWindows, event.modifierFlags.contains(.shift), let target = press.target {
                 toggleSelectedWindow(target)
                 return
             }
-            if !selectedWindows.isEmpty {
-                let targets = selectedWindows
-                if targets.count == 1 {
-                    delegate?.overlayView(self, didSelectWindow: targets[0], modifiers: event.modifierFlags)
-                } else {
-                    delegate?.overlayView(self, didSelectWindows: targets, modifiers: event.modifierFlags)
-                }
-                return
-            }
-            // A part of the window the wheel went into is taken as an area.
-            if let element = press.element {
-                delegate?.overlayView(self, didSelectElement: element, modifiers: event.modifierFlags)
-                return
-            }
-            if let target = press.target { delegate?.overlayView(self, didSelectWindow: target, modifiers: event.modifierFlags) }
+            confirmWindowSelection(target: press.target, element: press.element, modifiers: event.modifierFlags)
             return
         }
         switch purpose {
@@ -1160,7 +1349,22 @@ final class OverlayView: NSView {
         announceValue()
     }
 
+    /// AppKit can hand a Control-click over as a right-click. While an area is chosen Control is a key of the selection,
+    /// so its press, drag, and release stay the left button's.
+    private func isControlPress(_ event: NSEvent) -> Bool {
+        [.leftMouseDown, .leftMouseDragged, .leftMouseUp].contains(event.type) && mode == .area && !purpose.picksPixels
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        isControlPress(event) ? mouseDragged(with: event) : super.rightMouseDragged(with: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        isControlPress(event) ? mouseUp(with: event) : super.rightMouseUp(with: event)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
+        if !isAnnotating, isControlPress(event) { return mouseDown(with: event) }
         guard !isAnnotating else {
             super.rightMouseDown(with: event)
             return
@@ -1183,8 +1387,47 @@ final class OverlayView: NSView {
         }
     }
 
+    /// Shift is about to choose windows in All-In-One: the highlight goes out to the whole window, and back.
+    func holdShift(_ held: Bool) {
+        guard held != shiftHeld else { return }
+        shiftHeld = held
+        if isAllInOne, pickedElement != nil { withoutAnimation { updateSelectionLayers() } }
+    }
+
+    func holdCommand(_ held: Bool) {
+        guard held != commandHeld else { return }
+        let style = captureLoupeStyle
+        commandHeld = held
+        guard captureLoupeStyle != style else { return withoutAnimation { updateGuideLines() } }
+        restyleLoupe()
+    }
+
+    func holdMagnifier(_ held: Bool) {
+        guard held != magnifierHeld else { return }
+        magnifierHeld = held
+        restyleLoupe()
+        // The size reading makes way for the lens.
+        withoutAnimation { updateSelectionLayers() }
+    }
+
+    private func restyleLoupe() {
+        withoutAnimation {
+            window?.invalidateCursorRects(for: self)
+            layoutLoupe()
+            applyAppearance()
+            updatePointer(pointer)
+        }
+    }
+
     override func flagsChanged(with event: NSEvent) {
-        guard !isAnnotating, !isKeyboardFraming else { return }
+        // AppKit keeps a key's release to itself while Command is down.
+        if let magnifierKey, !event.modifierFlags.contains(.command), !CGEventSource.keyState(.combinedSessionState, key: magnifierKey) {
+            releaseMagnifier()
+        }
+        guard !isAnnotating else { return }
+        delegate?.overlayView(self, didSeeCommandHeld: event.modifierFlags.contains(.command))
+        guard !isKeyboardFraming else { return }
+        delegate?.overlayView(self, didSeeShiftHeld: event.modifierFlags.contains(.shift))
         delegate?.overlayView(self, didChangeModifiers: event.modifierFlags)
     }
 
@@ -1208,8 +1451,10 @@ final class OverlayView: NSView {
     /// as any other key does, ⌘Z in a framed area too.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.contains(.command) { _ = delegate?.overlayViewDidPutKeysAway(self) ?? putKeysAway() }
-        guard purpose == .measure, event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c",
-              let text = measure?.measurement else { return super.performKeyEquivalent(with: event) }
+        guard purpose == .measure, event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" else {
+            return super.performKeyEquivalent(with: event)
+        }
+        guard canUseMeasurement(), let text = measure?.measurement else { return true }
         delegate?.overlayView(self, didCopyMeasurement: text, ending: false)
         measure?.flashCopied()
         return true
@@ -1220,12 +1465,18 @@ final class OverlayView: NSView {
 
     override func keyUp(with event: NSEvent) {
         if event.keyCode == 49 { delegate?.overlayViewDidReleaseSpace(self) }
+        if event.keyCode == magnifierKey { releaseMagnifier() }
+    }
+
+    private func releaseMagnifier() {
+        magnifierKey = nil
+        delegate?.overlayView(self, didHoldMagnifier: false)
     }
 
     /// Marks what All-In-One's next area is for on the bar; nil for a plain capture.
     func markPurpose(_ choice: AllInOneBar.Choice?) {
         toolbar.markPurpose(choice)
-        toolbar.usesWindowPreview(purpose == .screenshot || purpose == .record, allInOne: isAllInOne)
+        toolbar.usesWindowPreview(opensWindowChooser, allInOne: isAllInOne)
         layoutToolbar()
         layoutSelfTimerBar()
     }
@@ -1234,10 +1485,7 @@ final class OverlayView: NSView {
         guard selfTimerDelay != nil else { return }
         let clamped = max(seconds, 1)
         let changed = clamped != selfTimerDelay
-        selfTimerDelay = clamped
-        selfTimerBar.select(clamped)
-        layoutSelfTimerBar()
-        window?.invalidateCursorRects(for: self)
+        setSelfTimerDelay(clamped)
         if changed {
             VoiceOver.announce(String(localized: "Self-Timer: \(clamped) seconds", bundle: .module), from: self)
             delegate?.overlayView(self, didChangeSelfTimerDelay: clamped)
@@ -1257,21 +1505,32 @@ final class OverlayView: NSView {
         }
     }
 
-    /// Highlights All-In-One's window under the pointer on this display, or nil for none.
-    func highlight(_ window: OverlayController.HoveredWindow?) {
-        guard window != highlightedWindow else { return }
+    /// Highlights the window under the pointer on this display, or nil for none; with `followingElements`, the
+    /// highlight goes on into its parts where areas snap to them.
+    func highlight(_ window: OverlayController.HoveredWindow?, followingElements: Bool = true) {
+        let changed = window != highlightedWindow || followingElements != followsElements
+        followsElements = followingElements
+        if !followingElements, mode == .area { leaveElements() }
         highlightedWindow = window
-        withoutAnimation { updateSelectionLayers() }
+        if changed {
+            withoutAnimation { updateSelectionLayers() }
+            if snapsToElements { updateHelp() }
+        }
+        followElements()
     }
 
     /// Keeps multi-window selections (All-In-One area-mode Shift-clicks or window-mode cross-display
     /// Shift-clicks) visible and synchronized across every display.
     func setSelectedWindows(_ windows: [WindowTarget]) {
         guard selectedWindows != windows else { return }
+        let changesActions = selectedWindows.isEmpty != windows.isEmpty
         selectedWindows = windows
         if !selectedWindows.isEmpty { leaveElements() }
-        withoutAnimation { updateSelectionLayers() }
-        refreshShortcuts()
+        withoutAnimation {
+            if changesActions { updateHintPill() }
+            updateSelectionLayers()
+        }
+        if changesActions { updateHelp() } else { placeShortcuts() }
     }
 
     /// Shows the screen as it is now instead of as it was frozen, for a recording set up from a frozen All-In-One.
@@ -1294,7 +1553,7 @@ final class OverlayView: NSView {
         case .area where mode != .area:
             delegate?.overlayView(self, didSwitchTo: .area)
         case .window:
-            if purpose == .screenshot || purpose == .record {
+            if opensWindowChooser {
                 delegate?.overlayViewDidRequestWindowPicker(self)
             } else if mode != .window {
                 delegate?.overlayView(self, didSwitchTo: .window)
@@ -1347,31 +1606,8 @@ final class OverlayView: NSView {
             line.lineCap = .round
         }
 
-        layoutLoupe()
-        loupe.masksToBounds = true
-        loupe.backgroundColor = .white
-        loupeImage.magnificationFilter = .nearest
-        loupeImage.contentsGravity = .resize
-        loupeGrid.strokeColor = CGColor(gray: 0, alpha: 0.08)
-        loupeGrid.lineWidth = 1 / display.backingScale
-        loupeCenter.fillColor = nil
-        loupeCenter.lineWidth = 1.5
-        loupeCenterOutline.fillColor = nil
-        loupeCenterOutline.lineWidth = 3
-        loupe.addSublayer(loupeImage)
-        loupe.addSublayer(loupeGrid)
-        loupe.addSublayer(loupeCenterOutline)
-        loupe.addSublayer(loupeCenter)
-
-        // A soft shadow under the lens and a white rim around it, both outside the masked lens.
-        loupeShadow.fillColor = .white
-        loupeShadow.shadowOpacity = 0.28
-        loupeShadow.shadowRadius = 12
-        loupeShadow.shadowOffset = CGSize(width: 0, height: -4)
-        loupeRim.strokeColor = .white
-        loupeRim.fillColor = nil
-        loupeRim.lineWidth = Theme.Loupe.rimWidth
-
+        buildLoupeLayers()
+        layOutGuideLines()
         sizePill.setScale(display.backingScale)
         hintPill.setScale(display.backingScale)
         loupePill.setScale(display.backingScale)
@@ -1386,7 +1622,7 @@ final class OverlayView: NSView {
         windowPreviewLayer.masksToBounds = true
         occludedWindowOutline.frame = bounds
         occludedWindowShade.frame = bounds
-        for sublayer in [backdrop, transientContent, room, windowPreviewLayer, outline, border, occludedWindowShade, occludedWindowOutline, snapEdges, lockedOutline, lockedBorder, crosshairOutline, crosshair, loupeShadow, loupe, loupeRim, hintPill.layer, sizePill.layer, loupePill.layer, shortcutPanel.layer, keyList.layer] {
+        for sublayer in [backdrop, transientContent, room, windowPreviewLayer, windowTint, outline, border, occludedWindowShade, occludedWindowOutline, snapEdges, lockedOutline, lockedBorder, guideLines, crosshairOutline, crosshair, loupeShadow, loupe, loupeRim, hintPill.layer, sizePill.layer, loupePill.layer, shortcutPanel.layer, keyList.layer] {
             root.addSublayer(sublayer)
         }
         withoutAnimation {
@@ -1395,31 +1631,79 @@ final class OverlayView: NSView {
         }
     }
 
-    private var loupeDiameter: CGFloat { usesCenteredPicker ? captureLoupeSize.diameter : Theme.Loupe.diameter }
+    private func buildLoupeLayers() {
+        layoutLoupe()
+        loupe.masksToBounds = true
+        loupe.backgroundColor = .white
+        loupeImage.magnificationFilter = .nearest
+        loupeImage.contentsGravity = .resize
+        loupeGrid.strokeColor = CGColor(gray: 0, alpha: 0.08)
+        loupeGrid.lineWidth = 1 / display.backingScale
+        loupeCenter.fillColor = nil
+        loupeCenter.lineWidth = 1.5
+        loupeCenterOutline.fillColor = nil
+        loupeCenterOutline.lineWidth = 3
+        loupe.addSublayer(loupeImage)
+        loupeRoom.fillRule = .evenOdd
+        loupeRoom.strokeColor = .white
+        loupeRoom.lineWidth = 1
+        loupe.addSublayer(loupeRoom)
+        loupe.addSublayer(loupeGrid)
+        loupeCross.fillColor = CGColor(gray: 0, alpha: 0.42)
+        loupe.addSublayer(loupeCross)
+        loupe.addSublayer(loupeCenterOutline)
+        loupe.addSublayer(loupeCenter)
+
+        // A soft shadow under the lens and a white rim around it, both outside the masked lens.
+        loupeShadow.fillColor = .white
+        loupeShadow.shadowOpacity = 0.28
+        loupeShadow.shadowRadius = 12
+        loupeShadow.shadowOffset = CGSize(width: 0, height: -4)
+        loupeRim.strokeColor = .white
+        loupeRim.fillColor = nil
+    }
+
+    private var usesSquareLens: Bool { captureLoupeStyle == .square && purpose != .color }
+    private var loupePixelsAcross: Int {
+        usesCenteredPicker ? Theme.Loupe.pixelsAcross : loupeLook.zoom.pixelsAcross(usesSquareLens ? captureLoupeSize : .medium)
+    }
+    private var loupeDiameter: CGFloat {
+        usesCenteredPicker ? captureLoupeSize.diameter : CGFloat(loupePixelsAcross) * loupeLook.zoom.cell
+    }
 
     /// Reused views may switch both size and purpose between sessions; keep every lens layer in sync.
     private func layoutLoupe() {
         let diameter = loupeDiameter
         let lensBounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
         loupe.bounds = lensBounds
-        loupe.cornerRadius = diameter / 2
+        let radius = usesSquareLens ? Theme.Loupe.squareRadius : diameter / 2
+        loupe.cornerRadius = radius
         loupeImage.frame = lensBounds
         loupeGrid.frame = lensBounds
-        loupeGrid.path = Self.gridPath(size: diameter, cells: Theme.Loupe.pixelsAcross)
-        loupeGrid.isHidden = usesCenteredPicker
+        loupeGrid.path = Self.gridPath(size: diameter, cells: loupePixelsAcross)
+        loupeGrid.isHidden = usesCenteredPicker || usesSquareLens || !loupeLook.showsLines
+        loupeCross.path = Self.lensCrossPath(size: diameter, cells: loupePixelsAcross)
+        loupeCross.isHidden = !usesSquareLens || !loupeLook.showsLines || magnifierHeld
+        loupeRoom.frame = lensBounds
+        loupeRoom.isHidden = !magnifierHeld
+        // The cross leaves its middle clear to mark the target; without it the cell is outlined, as in the round lens.
+        loupeCenter.opacity = loupeCross.isHidden && !magnifierHeld ? 1 : 0
+        loupeCenterOutline.opacity = loupeCenter.opacity
         loupeCenter.frame = lensBounds
         loupeCenterOutline.frame = lensBounds
         showsEdgeReticle = false
         layoutLoupeReticle()
         loupeShadow.bounds = lensBounds
-        loupeShadow.path = CGPath(ellipseIn: lensBounds, transform: nil)
+        loupeShadow.path = CGPath(roundedRect: lensBounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
         loupeShadow.shadowPath = loupeShadow.path
         loupeRim.bounds = lensBounds
-        loupeRim.path = CGPath(ellipseIn: lensBounds.insetBy(dx: -Theme.Loupe.rimWidth / 2, dy: -Theme.Loupe.rimWidth / 2), transform: nil)
+        let rim = loupeLook.border.width / 2
+        loupeRim.lineWidth = loupeLook.border.width
+        loupeRim.path = CGPath(
+            roundedRect: lensBounds.insetBy(dx: -rim, dy: -rim), cornerWidth: radius + rim, cornerHeight: radius + rim, transform: nil
+        )
     }
 
-    /// Colors that depend on appearance or accessibility settings. Read when a session starts and when
-    /// the appearance changes, never per event.
     private func setEdgeReticle(visible: Bool) {
         guard showsEdgeReticle != visible else { return }
         showsEdgeReticle = visible
@@ -1428,7 +1712,7 @@ final class OverlayView: NSView {
 
     private func layoutLoupeReticle() {
         let center = loupeDiameter / 2
-        let cell = loupeDiameter / CGFloat(Theme.Loupe.pixelsAcross)
+        let cell = loupeDiameter / CGFloat(loupePixelsAcross)
         let gap = cell / 2
         let path: CGPath
         if showsEdgeReticle {
@@ -1451,6 +1735,7 @@ final class OverlayView: NSView {
     private func applyAppearance() {
         let dimming = increasedContrast ? Theme.Overlay.dimmingIncreasedContrast : Theme.Overlay.dimming
         room.fillColor = CGColor(gray: 0, alpha: dimming)
+        loupeRoom.fillColor = room.fillColor
         let outlineOpacity = increasedContrast ? Theme.Overlay.outlineOpacityIncreasedContrast : Theme.Overlay.outlineOpacity
         outline.strokeColor = CGColor(gray: 0, alpha: outlineOpacity)
         crosshairOutline.strokeColor = CGColor(gray: 0, alpha: outlineOpacity)
@@ -1460,7 +1745,7 @@ final class OverlayView: NSView {
         loupeImage.opacity = translucentPicker ? 0.75 : 1
         loupe.backgroundColor = translucentPicker ? .clear : .white
         loupeShadow.fillColor = translucentPicker ? .clear : .white
-        loupeShadow.shadowOpacity = translucentPicker ? 0 : 0.28
+        loupeShadow.shadowOpacity = translucentPicker ? 0 : loupeLook.border.shadowOpacity
         updateLoupeCenter(for: pointer.flatMap { color(at: global($0)) })
         let isDark = effectiveAppearance.isDark
         sizePill.applyAppearance(dark: isDark, contrast: increasedContrast)
@@ -1474,10 +1759,6 @@ final class OverlayView: NSView {
         // Text: the selection reads as selected text (the system's selection color, lightly filled,
         // edged in the accent), over an undimmed screen. Screenshot: a white edge over a soft outline.
         let text = purpose == .text
-        // Picking a color and measuring show the screen as it is: they choose no area.
-        let undimmed = !purpose.dimsScreen
-        room.isHidden = undimmed
-        outline.isHidden = undimmed
         let accent = Theme.cgColor(.controlAccentColor, for: effectiveAppearance)
         measure?.applyAppearance(dark: isDark, contrast: increasedContrast, accent: accent)
         border.lineWidth = text ? Self.textSelectionEdge(increasedContrast: increasedContrast) : Theme.Overlay.borderWidth
@@ -1495,6 +1776,7 @@ final class OverlayView: NSView {
         border.fillColor = text
             ? Theme.cgColor(.selectedTextBackgroundColor, for: effectiveAppearance).copy(alpha: isDark ? 0.45 : 0.35)
             : nil
+        windowTint.fillColor = accent.copy(alpha: increasedContrast ? 0.5 : 0.35)
         // An edge that snapped is the accent and a half point heavier than the others (a point heavier on the
         // text selection's thin edge), so it reads without the color.
         snapEdges.strokeColor = accent
@@ -1531,12 +1813,31 @@ final class OverlayView: NSView {
         delegate?.pointerHitsWindow(target, at: point) ?? target.frame.contains(point)
     }
 
+    private func updateWindowPointer(_ point: CGPoint?, hadPointer: Bool) {
+        let hovered = point.flatMap { point in windows.first { pointerHits($0, at: global(point)) } }
+        if hovered != hoveredWindow || (hadPointer != (point != nil) && !selectedWindows.isEmpty) {
+            hoveredWindow = hovered
+            updateSelectionLayers()
+        } else if let point, !elementChain.isEmpty {
+            // Out of the part the wheel went into (or, at the window, out of the smallest part read), the parts
+            // read are for somewhere else: back to the window, read again on the next turn in.
+            let here = global(point)
+            let held = pickedElement?.frame ?? elementChain[0].frame
+            if !held.contains(here) {
+                leaveElements()
+                updateSelectionLayers()
+            }
+        }
+    }
+
     private func updatePointer(_ point: CGPoint?) {
         let hadPointer = pointer != nil
+        if mode == .window || steppedElements, elementLookup != nil, point != pointer { cancelElementLookup() }
         pointer = point
         // The panel goes where the pointer is, and keeps out of its way and the magnifier's; C takes a color only with
         // the pointer here, so its coming and going changes the keys too.
         defer { hadPointer == (point != nil) ? placeShortcuts() : refreshShortcuts() }
+        updateGuideLines()
         updateHintPill()
         let pointerLayers: [CALayer] = [crosshair, crosshairOutline, loupeShadow, loupe, loupeRim, loupePill.layer]
         if let point, wantsSystemCursor(at: global(point)) {
@@ -1549,95 +1850,133 @@ final class OverlayView: NSView {
             return
         }
         if mode == .window {
-            let hovered = point.flatMap { point in windows.first { pointerHits($0, at: global(point)) } }
-            if hovered != hoveredWindow || (hadPointer != (point != nil) && !selectedWindows.isEmpty) {
-                hoveredWindow = hovered
-                updateSelectionLayers()
-            } else if let point, !elementChain.isEmpty {
-                // Out of the part the wheel went into (or, at the window, out of the smallest part read), the parts
-                // read are for somewhere else: back to the window, read again on the next turn in.
-                let here = global(point)
-                let held = pickedElement?.frame ?? elementChain[0].frame
-                if !held.contains(here) {
-                    leaveElements()
-                    updateSelectionLayers()
-                }
-            }
+            updateWindowPointer(point, hadPointer: hadPointer)
             pointerLayers.forEach { $0.isHidden = true }
             return
         }
         guard let point, purpose != .text else {
+            if purpose == .color { setAccessibilityValue(nil) }
             pointerLayers.forEach { $0.isHidden = true }
             measure?.movePointer(to: nil)
             return
         }
-        let crosshairPath = Self.crosshairPath(at: point)
-        crosshair.path = crosshairPath
-        crosshairOutline.path = crosshairPath
-        crosshair.isHidden = false
-        crosshairOutline.isHidden = false
+        let native = showsSystemCrosshair
+        if !native {
+            let path = Self.crosshairPath(at: point)
+            crosshair.path = path
+            crosshairOutline.path = path
+        }
+        crosshair.isHidden = native
+        crosshairOutline.isHidden = native
         if purpose == .measure {
             // The ruler reads the screen itself; no magnifier. Its lines cross at the pointer, so the drawn
             // crosshair shows only while they do not: before the pixels are in, or while a box is up.
             for layer in [loupe, loupeRim, loupeShadow, loupePill.layer] { layer.isHidden = true }
             measure?.movePointer(to: point)
             updateMeasureCrosshair()
-            setAccessibilityValue(measure?.accessibilityValue)
             return
         }
 
-        // Once an area is begun, the lens and its reading go; the crosshair, drawn above, marks the pointer.
-        if usesCenteredPicker, hasStartedAreaSelection {
+        updateSelectionLoupe(at: point)
+    }
+
+    private var hidesSelectionLoupe: Bool {
+        if isAnnotating { return true }
+        if magnifierHeld { return false }
+        if usesCenteredPicker { return hasStartedAreaSelection }
+        return purpose.showsSystemCrosshair(with: captureLoupeStyle)
+    }
+
+    private func updateSelectionLoupe(at point: CGPoint) {
+        if hidesSelectionLoupe {
             for layer in [loupeShadow, loupe, loupeRim, loupePill.layer] { layer.isHidden = true }
             return
         }
 
-        // A capture's lens stays centered on the target, including at screen edges. Moving the lens
-        // away to keep it on screen would make its center cell point at the wrong location.
-        let diameter = loupeDiameter
-        let offset = Theme.Loupe.offset
-        let center = usesCenteredPicker ? point : magnifiedLensCenter(for: point)
+        let isCentered = usesCenteredPicker || magnifierHeld || loupeLook.position == .centered
+        let center = isCentered ? point : magnifiedLensCenter(for: point)
         for layer in [loupe, loupeRim, loupeShadow] { layer.position = center }
 
         let pixel = pixelCoordinate(at: point)
         if let frame = capturedFrame {
-            if usesCenteredPicker {
-                // Match the backdrop's coordinates exactly: this is a clear target, not a zoomed image.
-                loupeImage.contentsRect = CGRect(
-                    x: (point.x - diameter / 2) / bounds.width, y: (point.y - diameter / 2) / bounds.height,
-                    width: diameter / bounds.width, height: diameter / bounds.height
-                )
-            } else {
-                loupeImage.contentsRect = Self.contentsRect(around: pixel, in: frame.image)
-            }
-            let color = frame.color(atPixel: pixel.x, pixel.y)
-            updateLoupeCenter(for: color)
-            loupePill.swatch = color?.cgColor
-            // The reading is what a click (or C) copies, in Settings' notation.
-            let value = color.map { $0.string(in: colorFormat) }
-            loupePill.text = value.map { "\(pixel.x), \(pixel.y)   \($0)" } ?? "\(pixel.x), \(pixel.y)"
-            // VoiceOver hears the color under the crosshair while picking.
-            if purpose == .color { setAccessibilityValue(value) }
-            for layer in [loupe, loupeRim, loupeShadow] { layer.isHidden = false }
-            if usesCenteredPicker {
+            positionLensImage(in: frame, at: point, pixel: pixel)
+            if isCentered && !magnifierHeld {
                 crosshair.isHidden = true
                 crosshairOutline.isHidden = true
             }
-        } else {
-            loupePill.swatch = nil
-            loupePill.text = "\(pixel.x), \(pixel.y)"
-            for layer in [loupe, loupeRim, loupeShadow] { layer.isHidden = true }
         }
-        loupePill.layer.isHidden = false
+        for layer in [loupe, loupeRim, loupeShadow] { layer.isHidden = capturedFrame == nil }
+        updateLoupeReading(at: point, pixel: pixel, center: center)
+    }
+
+    private func positionLensImage(in frame: CapturedFrame, at point: CGPoint, pixel: (x: Int, y: Int)) {
+        if usesCenteredPicker {
+            // The actual-size lens matches the backdrop even when clipped by the display edge.
+            let diameter = loupeDiameter
+            loupeImage.contentsRect = CGRect(
+                x: (point.x - diameter / 2) / bounds.width, y: (point.y - diameter / 2) / bounds.height,
+                width: diameter / bounds.width, height: diameter / bounds.height
+            )
+        } else if magnifierHeld {
+            magnifyEdge(at: point)
+        } else {
+            loupeImage.contentsRect = contentsRect(around: pixel, in: frame.image)
+        }
+    }
+
+    private func updateLoupeReading(at point: CGPoint, pixel: (x: Int, y: Int), center: CGPoint) {
+        loupePill.layer.isHidden = !loupeLook.showsReading || magnifierHeld
+        // The centered reticle adapts to the sampled color even when its label is off.
+        guard !loupePill.layer.isHidden || usesCenteredPicker else { return }
+        let color = capturedFrame?.color(atPixel: pixel.x, pixel.y)
+        updateLoupeCenter(for: color)
+        guard !loupePill.layer.isHidden else { return }
+        loupePill.swatch = color?.cgColor
+        let value = color.map { $0.string(in: colorFormat) }
+        loupePill.text = value.map { "\(pixel.x), \(pixel.y)   \($0)" } ?? "\(pixel.x), \(pixel.y)"
+        if purpose == .color { setAccessibilityValue(value) }
+        positionLoupeReading(at: point, lensCenter: loupe.isHidden ? nil : center)
+    }
+
+    /// The edge between captured pixels nearest `point`, where a drag puts the selection's own, in the middle of the lens.
+    private func magnifyEdge(at point: CGPoint) {
+        let scale = display.pixelsPerPoint
+        let edge = CGPoint(x: (point.x * scale).rounded() / scale, y: (point.y * scale).rounded() / scale)
+        let side = CGFloat(loupePixelsAcross) / scale
+        loupeImage.contentsRect = CGRect(
+            x: (edge.x - side / 2) / bounds.width, y: (edge.y - side / 2) / bounds.height,
+            width: side / bounds.width, height: side / bounds.height
+        )
+        loupeEdge = edge
+        updateLoupeRoom()
+    }
+
+    /// Where the lens Z brings is, for what makes way for it.
+    var magnifierFrame: CGRect? {
+        guard magnifierHeld, let pointer else { return nil }
+        return CGRect(x: pointer.x, y: pointer.y, width: 0, height: 0).insetBy(dx: -loupeDiameter / 2, dy: -loupeDiameter / 2)
+    }
+
+    func updateLoupeRoom() {
+        guard magnifierHeld, let loupeEdge else { return }
+        let zoom = loupeDiameter * display.pixelsPerPoint / CGFloat(loupePixelsAcross)
+        var transform = CGAffineTransform(translationX: loupeDiameter / 2, y: loupeDiameter / 2)
+            .scaledBy(x: zoom, y: zoom).translatedBy(x: -loupeEdge.x, y: -loupeEdge.y)
+        loupeRoom.path = room.path?.copy(using: &transform)
+    }
+
+    private func positionLoupeReading(at point: CGPoint, lensCenter: CGPoint?) {
         let pillSize = loupePill.layer.bounds.size
-        var pillOrigin = loupe.isHidden
-            ? CGPoint(x: point.x + offset, y: point.y - offset - pillSize.height)
-            : CGPoint(x: center.x - pillSize.width / 2, y: center.y - diameter / 2 - pillSize.height - 8)
-        if !loupe.isHidden {
-            let flippedAbove = !usesCenteredPicker && center.y > point.y
-            if flippedAbove || pillOrigin.y < bounds.minY + 6 {
-                pillOrigin.y = center.y + diameter / 2 + 8
+        var pillOrigin: CGPoint
+        if let center = lensCenter {
+            let distance = loupeDiameter / 2 + 8
+            pillOrigin = CGPoint(x: center.x - pillSize.width / 2, y: center.y - distance - pillSize.height)
+            if center.y > point.y || pillOrigin.y < bounds.minY + 6 {
+                pillOrigin.y = center.y + distance
             }
+        } else {
+            let offset = Theme.Loupe.offset
+            pillOrigin = CGPoint(x: point.x + offset, y: point.y - offset - pillSize.height)
         }
         pillOrigin.x = min(max(pillOrigin.x, bounds.minX + 6), max(bounds.minX + 6, bounds.maxX - pillSize.width - 6))
         pillOrigin.y = min(max(pillOrigin.y, bounds.minY + 6), max(bounds.minY + 6, bounds.maxY - pillSize.height - 6))
@@ -1667,8 +2006,8 @@ final class OverlayView: NSView {
 
     /// The part of the frame the magnifier shows: `pixelsAcross` pixels centered on `pixel`. Layer
     /// contents are addressed bottom-up, so the row is flipped.
-    private static func contentsRect(around pixel: (x: Int, y: Int), in image: CGImage) -> CGRect {
-        let across = CGFloat(Theme.Loupe.pixelsAcross)
+    private func contentsRect(around pixel: (x: Int, y: Int), in image: CGImage) -> CGRect {
+        let across = CGFloat(loupePixelsAcross)
         let half = (across - 1) / 2
         let width = CGFloat(image.width), height = CGFloat(image.height)
         let left = CGFloat(pixel.x) - half
@@ -1687,6 +2026,53 @@ final class OverlayView: NSView {
             ])
         }
         return path
+    }
+
+    /// A bar a pixel wide each way across the lens, but for the pixel in the middle.
+    private static func lensCrossPath(size: CGFloat, cells: Int) -> CGPath {
+        let path = CGMutablePath()
+        let cell = size / CGFloat(cells)
+        let arm = (size - cell) / 2
+        for start in [0, arm + cell] {
+            path.addRect(CGRect(x: start, y: arm, width: arm, height: cell))
+            path.addRect(CGRect(x: arm, y: start, width: cell, height: arm))
+        }
+        return path
+    }
+
+    /// Four lines out from the pointer's own crosshair, each dark over a light edge, to read on anything.
+    private func layOutGuideLines() {
+        let pixel = 1 / display.backingScale
+        let gap: CGFloat = 14
+        let center = CGPoint(x: bounds.width, y: bounds.height)
+        guideLines.bounds = CGRect(x: 0, y: 0, width: 2 * bounds.width, height: 2 * bounds.height)
+        for (gray, alpha, width) in [(1.0, 0.45, 3 * pixel), (0.0, 0.65, pixel)] {
+            let lines = [
+                CGRect(x: 0, y: center.y - width / 2, width: center.x - gap, height: width),
+                CGRect(x: center.x + gap, y: center.y - width / 2, width: center.x - gap, height: width),
+                CGRect(x: center.x - width / 2, y: 0, width: width, height: center.y - gap),
+                CGRect(x: center.x - width / 2, y: center.y + gap, width: width, height: center.y - gap),
+            ]
+            for frame in lines {
+                let line = CALayer()
+                line.frame = frame
+                line.backgroundColor = CGColor(gray: gray, alpha: alpha)
+                guideLines.addSublayer(line)
+            }
+        }
+        guideLines.isHidden = true
+    }
+
+    private func updateGuideLines() {
+        let asked = guideLinesShow == .always || guideLinesShow == .whileCommandHeld && commandHeld
+        guard asked, let pointer, mode == .area, !isAnnotating, purpose.showsGuideLines, !wantsSystemCursor(at: global(pointer)) else {
+            guideLines.isHidden = true
+            return
+        }
+        // Through the middle of the pixel under the pointer.
+        let scale = display.backingScale
+        guideLines.position = CGPoint(x: (floor(pointer.x * scale) + 0.5) / scale, y: (floor(pointer.y * scale) + 0.5) / scale)
+        guideLines.isHidden = false
     }
 
     private static func gridPath(size: CGFloat, cells: Int) -> CGPath {
@@ -1717,11 +2103,12 @@ final class OverlayView: NSView {
     func global(_ point: CGPoint) -> CGPoint {
         CGPoint(x: point.x + display.frame.minX, y: point.y + display.frame.minY)
     }
+}
 
-    func withoutAnimation(_ body: () -> Void) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        body()
-        CATransaction.commit()
-    }
+@MainActor
+func withoutAnimation(_ body: () -> Void) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    body()
+    CATransaction.commit()
 }

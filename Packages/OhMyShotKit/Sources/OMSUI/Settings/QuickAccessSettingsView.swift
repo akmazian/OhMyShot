@@ -29,9 +29,10 @@ struct QuickAccessSettingsView: View {
 
     var body: some View {
         SettingsPane {
+            SettingsHeading(title: SettingsSections.cardLayout, first: true)
             SettingsRow(String(localized: "Position", bundle: .module), help: [
                 HelpTopic(String(localized: "Move and resize the cards", bundle: .module), Text("Hold Option and drag a card to put the cards anywhere on the screen: they keep to the nearest corner, coming in from its side and growing away from it, and Position shows Custom. Drag a card’s inner edge, the side away from the screen’s edge, to make the cards any width; Size then shows Custom. Choosing a position or a size here puts them back.", bundle: .module)),
-                HelpTopic(String(localized: "Show on the display with the pointer", bundle: .module), Text("Cards stand on the display the capture was taken on. With this on they stand on the display where the pointer is when the capture is taken.", bundle: .module)),
+                HelpTopic(String(localized: "Show on the display with the pointer", bundle: .module), Text("Cards normally appear on the display you captured. Turn this on to use the display under the pointer when the card appears.", bundle: .module)),
             ]) {
                 Picker(selection: position) {
                     Text("Bottom Left", bundle: .module).tag(QuickAccessCorner?.some(.bottomLeft))
@@ -62,7 +63,7 @@ struct QuickAccessSettingsView: View {
                 .fixedSize()
             }
             SettingsRow(String(localized: "Buttons", bundle: .module), help: [
-                HelpTopic(String(localized: "Customize Buttons…", bundle: .module), Text("Choose the buttons on a Quick Access card and their order: Copy and Save in its middle, and down its sides the editor, Pin to Screen, Upload, Recognize Text, and Move to Trash, with AirDrop and Share… left out until you choose them. A button left out keeps its key, and the card’s More menu still has it.", bundle: .module)),
+                HelpTopic(String(localized: "Customize Buttons…", bundle: .module), Text("Choose which button stands where on a Quick Access card: down its sides, at the top and bottom, and in its middle. A button left off keeps its key, and the card’s right-click menu still has it.", bundle: .module)),
             ]) {
                 Button {
                     customizesButtons = true
@@ -89,7 +90,7 @@ struct QuickAccessSettingsView: View {
                 }
             }
 
-            SettingsDivider()
+            SettingsHeading(title: SettingsSections.closing)
 
             SettingsRow(String(localized: "Close cards", bundle: .module), help: [
                 HelpTopic(String(localized: "Close cards", bundle: .module), Text("A card waits while the pointer is over it, its menu is open, it is being dragged, Quick Look shows it, it has the keyboard, the editor has its capture open, or its upload is going. It then has at least 4 seconds more, or the selected delay if shorter. Close leaves the capture in Capture History, unless History is set to Never in General, when a card that was not saved takes its capture with it; Save and Close also saves a copy to the folder chosen in General, without asking for a name, and keeps the card if that fails.", bundle: .module)),
@@ -97,21 +98,10 @@ struct QuickAccessSettingsView: View {
             ]) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Picker(selection: $settings.quickAccessCloseAfter) {
-                            ForEach(SettingsStore.quickAccessCloseDelays, id: \.self) { seconds in
-                                if seconds == 0 {
-                                    Text("Never", bundle: .module).tag(seconds)
-                                } else if seconds == 1 {
-                                    Text("After 1 second", bundle: .module).tag(seconds)
-                                } else {
-                                    Text("After \(seconds) seconds", bundle: .module).tag(seconds)
-                                }
-                            }
-                        } label: {
-                            Text("Close cards", bundle: .module)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        CardCloseDelayPicker(
+                            delays: SettingsStore.quickAccessCloseDelays, selection: $settings.quickAccessCloseAfter,
+                            label: Text("Close cards", bundle: .module)
+                        )
                         Picker(selection: $settings.quickAccessCloseAction) {
                             Text("Close", bundle: .module).tag(QuickAccessCloseAction.close)
                             Text("Save and close", bundle: .module).tag(QuickAccessCloseAction.saveAndClose)

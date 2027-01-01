@@ -14,8 +14,10 @@ tag, and CI builds every push to main the way it does (Releasing from CI, below)
 - Release builds check `https://www.ohmyshot.org/updates/appcast`. The website Worker streams the original signed
   GitHub appcast unchanged. Its `/updates/download/v<version>/OhMyShot-<version>.zip` endpoint streams the archive,
   including byte-range requests, so neither request redirects the user's Mac to GitHub. The app retries transport
-  failures once through GitHub directly. For a manual check or download, dismiss Sparkle’s error alert to start
-  that retry; a retried download asks for installation confirmation again. Signature failures are not retried through a different source.
+  failures once through GitHub directly. Only report an error if the retry also fails. A download can continue
+  without a second prompt only when both signed feeds identify the same version, build, archive URL, byte count
+  and EdDSA signature. A different enclosure needs fresh consent. Never retry a cancellation, offline condition,
+  signature failure or validation failure on another source.
 - Deploy the companion website change **before shipping this app**. The update routes have no new secrets or storage
   dependencies. This removes the user's direct GitHub dependency; Cloudflare's international network is not a mainland
   CDN SLA. Check the feed and a complete archive download on mainland networks without VPN before release. A dedicated
@@ -25,13 +27,31 @@ tag, and CI builds every push to main the way it does (Releasing from CI, below)
   Never rewrite a signed feed at the proxy. Release publishing stays the same; no second upload is necessary.
 - The system background activity scheduler checks every six hours (± one hour). Enabling checks also checks at launch
   unless the last check was less than 4.5 hours ago. Automatic checks remain on by default and can be disabled in Settings.
-- A found version is persisted by build number and stays at the top of the status menu, with an arrow beside its icon,
-  until the installed build catches up. Opening/dismissing Sparkle does not erase it. Settings also shows the version.
-  A reminder offers Update Now and Remind Me Tomorrow, at most once per version per day, when no capture, recording,
-  editor or modal is active. If busy, the menu remains available; finishing a capture, activation and scheduled wakes retry the reminder.
-- Downloads and installation still require confirmation. The updater never forces a restart during a capture.
+- The menu bar arrow, the first menu entry and Settings › General show the pending version. A version saved on
+  disk is a hint. Only a live Sparkle offer can start a download. A scheduled check holds its original reply while
+  capture, recording, live production, editing, onboarding or a modal window prevents showing the reminder.
+- A modeless window offers **Download Update**, **Remind Me Tomorrow** and **Skip This Version**. It shows the
+  installed and offered versions, download size when known, and expandable release notes from the signed feed.
+  It takes no keyboard focus on automatic presentation. Closing the offer is equivalent to reminding tomorrow.
+  The 24-hour reminder interval is measured from presentation or explicit dismissal. Background polling does
+  not extend it. Skipping suppresses that build. A manual check can still find it.
+- Download Update replies to the existing session directly. The same window shows progress and Cancel, then
+  preparation, then **Install and Relaunch** and **Install on Quit**. Closing a download cancels it. Closing
+  the ready window leaves installation for normal quit. Reopening through the menu or Settings focuses the
+  existing transfer. Busy work disables immediate relaunch. Becoming idle only reenables that choice.
+- Sparkle retains responsibility for feed and archive validation, extraction, installation, and its standard
+  dialogs for special updates, errors and the up-to-date result.
 - Debug builds have no production feed. `ohmyshot-dev://debug/updates-preview` shows a **simulated** 0.2.0 menu reminder
-  and the Unreleased notes for visual QA, without checking or downloading an update.
+  and the Unreleased notes for visual QA. An empty Unreleased section shows the installed release instead.
+  Use `ohmyshot-dev://debug/updates-reminder-preview` to expand the simulated reminder’s bundled notes.
+  Neither preview checks for updates or starts a download.
+
+### Local update interaction checks
+
+Run `Scripts/test-capture-delivery.sh --updates` on a Mac. Add `--no-build` to reuse a current Debug build.
+The check links the app’s own code into a temporary host and serves an ephemeral signed feed on loopback.
+It exercises the real deferred offer, single-click download request, cancellation, snooze, skip bookkeeping,
+and restart decisions without installing a release or using production signing material.
 
 ### Mainland distribution acceptance
 
@@ -124,9 +144,15 @@ version too. The app reads its selected language's matching version, falling bac
 it never substitutes a different version's notes. English remains the source of truth.
 Notes work offline and don't execute HTML or JavaScript. Headings, paragraphs, bullet lists, inline Markdown (bold,
 italic, links, inline code), and fenced code blocks are supported. Other Markdown constructs stay readable as text.
-The default banner is a blue/teal native illustration. To customize it, add a `ReleaseBanner` image set to
-`App/Assets.xcassets` (recommended 1200 × 400 or larger); it is bundled and code-signed too. Keep its lower-left area
-clear for the localized headline. Without an image, the default banner is always available.
+Version History lets readers revisit earlier bundled releases without a network request. Keep previous versions
+in newest-first order and use a date like `## [1.2.0] - 2026-12-29` for the localized date in the header and menu.
+A single opening heading becomes the title. In a list, a complete bold opening sentence such as
+`- **Faster capture.** Start from the menu bar.` becomes a short heading above its explanation. Keep multi-section
+headings with their respective changes. The pre-install preview uses the same layout with links disabled.
+
+The header includes a small native illustration of an area capture. To change the picture inside the capture,
+add a `ReleaseBanner` image set to `App/Assets.xcassets`. macOS signs it with the app. Use a landscape image
+around 5:3 with the subject near the center. The title and version sit beside the picture.
 
 ## The signing key
 
@@ -222,9 +248,12 @@ builds the packages for Intel as well.) So did the build for `arch=arm64` until 
 release compiled MLX and the rest for Intel too, half of all its compiling, for an app that links none of it. The script
 now gives `ARCHS=arm64` to every target.
 
-`Scripts/release.sh --check` makes only the checks of step 4 that need no Mac (nothing uncommitted, the tag, the
-section in CHANGELOG.md, the feed's build number, and with `--publish` gh). CI runs
-`Scripts/release.sh --build-only`, including the notices and updater checks, without distribution signing.
+`Scripts/release.sh --check` verifies a three-part version, a positive build number, the working tree,
+the tag, the changelog section and every build number in the existing appcast. It also checks for
+untracked inputs under App, Config, Extensions, Helpers, Packages, Scripts and Tools/dmg. With
+`--publish` it checks GitHub access. Network errors and malformed feeds stop the release. Only a new
+distribution with no published feed should use `--first-release`, which permits an HTTP 404.
+CI runs `Scripts/release.sh --build-only` for the build, notices and updater checks without distribution signing.
 
 Both command-line Release builds use `Config/ReleaseBuild.xcconfig` for the app, the packages and the helpers.
 Keep the complete application bundle together. The MCP executable, share extension and text reader resolve
@@ -347,6 +376,7 @@ whenever they're set (its header lists them):
 | Variable | Instead of |
 | --- | --- |
 | `SIGNING_KEYCHAIN` | the keychain search list: the identity is taken from that keychain alone (`codesign --keychain`) |
+| `CAMERA_HOST_PROFILE` | path to the Developer ID provisioning profile for the host, required for a signed release |
 | `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER` | the keychain profile: notarytool's `--key`, `--key-id`, `--issuer` |
 | `SPARKLE_KEY_FILE` | the keychain account `ohmyshot`: `generate_appcast --ed-key-file` |
 
@@ -403,11 +433,11 @@ upload of 15 MB. A release with no cache at all would take about 8 minutes.
 
 ### The tests
 
-Pull requests to main and pushes that run CI use a hosted Mac for the offline script checks and a
-permission-free set of Swift suites. `python3 -I Scripts/ci-swift-tests.py` checks the test report for
-missing suites, skips and failures. The main branch build still runs the distribution checks separately.
+CI runs the same offline script checks and permission-free Swift suites on pull requests, pushes to main
+and manual runs. `python3 -I Scripts/ci-swift-tests.py` checks the test report for missing suites, skips
+and failures. The main branch build runs the distribution checks separately.
 
-Run `Scripts/test.sh --no-parallel` on a physical Mac for both packages. Keep the desktop unlocked
+Run `Scripts/test.sh --no-parallel` on a physical Mac for all three packages. Keep the desktop unlocked
 through the window tests. Quick Look runs an AppKit event loop, so Swift Build hosts the native
 keyboard and mouse tests in a separate target. Check the summary for each target and count skipped
 tests separately. The opt-in capture and OCR checks are described in [the performance log](perf.md)
@@ -415,42 +445,93 @@ and [the OCR notes](ocr.md). Run
 `Scripts/test-capture-delivery.sh` for the application target's synthetic delivery check. It uses a
 private pasteboard and a temporary history directory.
 
+For changes to the launcher, Settings, onboarding or recovery notices, render the native windows
+and read their accessibility trees in all six languages and both appearances. Each combination gets
+a temporary home and an isolated preferences domain. The check leaves global shortcuts and the installed
+app alone. The PNGs come from AppKit’s offscreen views, which can omit sidebar material or draw a
+shortcut label twice. Check the matching accessibility report and the actual window before reporting
+a missing or duplicate control.
+
+```sh
+OMS_INTERFACE_SNAPSHOTS="$PWD/build/ui-review/final" Scripts/test-capture-delivery.sh --interface
+Scripts/test-capture-delivery.sh --capture-routing --no-build
+Scripts/test-capture-delivery.sh --upload --no-build
+Scripts/test-capture-delivery.sh --recording --no-build
+Scripts/test-capture-delivery.sh --text --no-build
+```
+
+The two `capture-launcher-*.png` images show just the capture cards and tool rows for the READMEs.
+The other PNGs have matching JSON reports. Check the minimum widths in French and Spanish and the
+nonactivating Copy Again notice. Verify spoken feedback separately with VoiceOver.
+
+To check streaming recognition, translation before Stop and the timing of saved captions on macOS 26
+or later, use a Mac with these voices, speech models and translation languages installed. The optional
+fixtures use synthesized speech and never open a microphone. Omit either variable to test one direction.
+
+```sh
+mkdir -p build/captions
+say -v Samantha -r 145 -o build/captions/en.aiff "The blue bicycle is parked near the train station. The next train leaves at seven thirty. Thank you for listening."
+say -v Tingting -r 155 -o build/captions/zh.aiff "蓝色的自行车停在火车站旁边。下一班火车将在七点半出发。谢谢大家收听。"
+OMS_CAPTION_SPEECH_FIXTURE="$PWD/build/captions/en.aiff" \
+OMS_CAPTION_CHINESE_FIXTURE="$PWD/build/captions/zh.aiff" \
+Scripts/test-capture-delivery.sh --recording
+```
+
+To exercise the narrow toolbars and capture the Replay panel’s own test windows, run the following
+from the project root. The extended Replay cases use simulated permission states.
+
+```sh
+OMS_INPLACE_PREVIEW_DIR="$PWD/build/ui-review/annotation" \
+OMS_REPLAY_PREVIEW_DIR="$PWD/build/ui-review/replay" OMS_REPLAY_PREVIEW_EXTENDED=1 \
+swift test --package-path Packages/OhMyShotKit --no-parallel \
+  --filter 'InPlaceAnnotationTests|QuickAccessFocusTests|ReplayPanelPreviewTests'
+```
+
 On Apple silicon, run `Scripts/test-pin-annotation.sh` to check the Annotate menu on clipboard,
-file and capture pins, plus opening a shared picture. It uses Release optimizations and a temporary
+file and capture pins, plus opening a shared picture. It also runs the Annotate from Clipboard
+shortcut handler directly with PNG data, a second picture as TIFF and a file URL. The check keeps
+the editor open past the crash interval reported in [#165](https://github.com/MMFoundation/OhMyShot/issues/165)
+and verifies the picture and scale. It uses Release optimizations, a private pasteboard and a temporary
 home for each case. Pass `--no-build` to reuse a current local Release build.
 
 The package tests were tried on GitHub's
 macOS runners, which are virtual machines, on 2026-11-05: the VLM package's passed (in 4½ minutes), but much of
 OhMyShotKit's needs a Mac. Vision's text recognition failed in 9 OCR tests (`e5rtError("e5rt_e5_compiler_compile call
 failed")`), as did Live Text in a pin (PinViewTests) and a studio export's colors (StudioExportTests), and the recording
-tests (GIFMakerTests first) and those of the next target hung until stopped. A runner on a Mac of our own (below)
-would run them all, and the release could wait for them there.
+tests (GIFMakerTests first) and those of the next target hung until stopped. Run hardware-dependent
+checks separately on a Mac with the required devices and permissions.
 
-### The runner
+### The runners
 
-The app needs the macOS 27 SDK, so the job stops on an Xcode without it. GitHub's `macos-26` and `macos-latest` images
-only have Xcode 26.
+CI uses [GetMac](https://getmac.io/docs/github-runners/getting-started) for Swift and sampling checks on
+main, including manual runs. All other macOS jobs use [Namespace runner profiles](https://namespace.so/docs/solutions/github-actions).
+The Linux preflight, publication and ClickUp jobs continue to use GitHub-hosted Ubuntu.
 
-- **Namespace's `namespace-profile-ohmyshot-build` runner** (the default for both CI and Release). Uses
-  `/Applications/Xcode_27.2.app` (or falls back to `xcode-select -p` on self-hosted runners when `RELEASE_XCODE` is a
-  version number); the repository variable `RELEASE_XCODE` picks another version or path.
-- **GitHub's `xcode-27` image** (fallback override via `RELEASE_RUNNER` or `runner` input). A preview on 2026-11-02: macOS 27.0.1 with Xcode 27.0, 27.1 (its
-  default), and the 27.2 release candidate (27B48), as the runner-images repository lists them. The job uses
-  `/Applications/Xcode_27.2.app`, and stops when the image has none; the repository variable `RELEASE_XCODE` picks
-  another version, or the path of an Xcode. CI builds with the same one, which its caches have to come from for a
-  release to use them. (The maintainer's Mac builds with Xcode 27.2 beta 27B5019j.) Standard runners cost nothing for
-  a public repository.
-- **A Mac of our own.** Register a self-hosted runner for macOS ARM64 (the MMFoundation organization's or the
-  repository's Settings › Actions › Runners › New self-hosted runner) with a label nothing else uses, such as
-  `ohmyshot-release`, and set the repository variable `RELEASE_RUNNER` to it, or type it in Run workflow's runner field.
-  Without `/Applications/Xcode_<RELEASE_XCODE>.app` the job uses the Xcode that `xcode-select -p` names (set
-  `RELEASE_XCODE` to `/Applications/Xcode-beta.app` to say so). It never uses the login keychain's identity: its own
-  keychain goes at the end of the keychain search list while it runs, and is deleted afterwards. The runner's `PATH`
-  needs Homebrew's `bin` for XcodeGen. GitHub advises self-hosted runners only for private repositories: this one is
-  public, and a pull request from a fork runs the workflows in that pull request, which can name the runner's label.
-  So give the runner to this repository alone (an organization runner group lets only private repositories use it
-  unless told otherwise), choose Settings › Actions › General › "Require approval for all external contributors" for
-  fork pull requests, and keep the hosted image the default.
+| Job | Runner | Capabilities |
+| --- | --- | --- |
+| Swift and sampling checks on main | `getmac` | Fresh Mac for each job, no GitHub Actions cache access or signing secrets |
+| Swift and sampling checks on pull requests and manual runs outside main | `namespace-profile-ohmyshot-tests` | Restricted access, no persistent cache volumes, no GitHub Actions cache access or signing secrets |
+| CI Build on main and manual runs | `namespace-profile-ohmyshot-build` | Restores and updates the package and compilation caches |
+| Build, sign, and notarize | `namespace-profile-ohmyshot-build` by default | Restores CI caches and uses a temporary signing keychain |
+| Verify release distribution | Same profile as the release, in a fresh job | Uses the public key, without signing secrets or repository writes |
+
+Both Namespace profiles use Apple silicon Macs with 6 vCPUs and 14 GB of RAM. The shared Xcode action selects
+`/Applications/Xcode_27.2.app` by default, falls back to the runner's selected Xcode if that version
+is absent, and checks for the macOS 27 SDK or later. An explicit Xcode path must exist.
+Only full app builds install the Metal toolchain and XcodeGen.
+
+Keep the Namespace test profile at [Restricted access](https://namespace.so/docs/solutions/github-actions/runner-controls/access-levels)
+with Cache Volumes off. On both providers the test job checks out without persisted credentials. Its
+[`cache-mode: none`](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#controlling-cache-access-with-cache-mode)
+also disables access through the GitHub cache token. Review changes to workflows from forks before
+approving them. A pull request can change the workflow file itself.
+
+For a release, the manual `runner` input takes precedence over the repository variable `RELEASE_RUNNER`.
+Use the full label of a trusted Namespace macOS profile. Empty labels, labels outside
+`namespace-profile-*` and the test profile fall back to `namespace-profile-ohmyshot-build`.
+The release forwards the override to distribution verification. Re-enter the same override if you run
+**Verify release distribution** separately. To try a changed workflow, run it from the updated branch.
+Re-running an earlier job uses the workflow from its original commit.
 
 ### The secrets
 
@@ -460,13 +541,22 @@ Repository secrets (Settings › Secrets and variables › Actions), by name:
 | --- | --- |
 | `DEVELOPER_ID_P12_BASE64` | the Developer ID Application certificate with its private key, as a .p12, in base64 |
 | `DEVELOPER_ID_P12_PASSWORD` | the .p12's password |
+| `CAMERA_HOST_PROFILE_BASE64` | base64 of the Developer ID host profile for `io.github.fzlzjerry.ohmyshot`, with System Extension installation |
 | `KEYCHAIN_PASSWORD` | a random password for the job's keychain (without it, each run makes one) |
 | `NOTARY_KEY_P8_BASE64` | the App Store Connect API key, the `AuthKey_<key ID>.p8` file, in base64 |
 | `NOTARY_KEY_ID` | that key's ID |
 | `NOTARY_ISSUER_ID` | the issuer ID shown above the team keys (an individual key has none: leave it unset) |
 | `SPARKLE_PRIVATE_KEY` | the Sparkle EdDSA private key, as `generate_keys -x` exports it |
 
-To add them with `gh` from the repository's folder (`gh secret set NAME` with nothing on its input asks for the value):
+Releases starting with 0.13.1 bundle the macOS camera extension. When changing the Developer ID certificate,
+export a matching Developer ID profile for the host with System Extension enabled. Use
+`base64 -i /path/to/host.provisionprofile | gh secret set CAMERA_HOST_PROFILE_BASE64` to update the repository
+secret. Never commit a provisioning profile. A test or build-only job compiles the standalone camera without
+any release credentials. The distribution job checks the team, certificate, entitlement and expiry, signs the
+sandboxed extension first, then signs the host with its profile. The camera uses a team-prefixed app group.
+Verify the result with `python3 -I Scripts/camera-project.py --verify /path/to/OhMyShot.app --distribution`.
+
+To add the other secrets with `gh` from the repository's folder (`gh secret set NAME` with nothing on its input asks for the value):
 
 1. The Developer ID identity. In Keychain Access › login › My Certificates, select only "Developer ID Application: …
    (DT6YQU64FF)", File › Export Items…, as Personal Information Exchange (.p12), with a new password. (`security export
@@ -498,8 +588,8 @@ To add them with `gh` from the repository's folder (`gh secret set NAME` with no
    rm sparkle-private-key
    ```
 
-Repository variables, both optional: `RELEASE_RUNNER` (the runner's label; `namespace-profile-ohmyshot-build` without it) and
-`RELEASE_XCODE` (`27.2` without it).
+The optional `RELEASE_RUNNER` selects a trusted Namespace macOS profile for release and verification.
+The optional `RELEASE_XCODE` sets the Xcode version or path for all macOS jobs. Its default is `27.2`.
 
 ## Trying the updater without a release
 
@@ -526,8 +616,8 @@ python3 -m http.server 19020 --bind 127.0.0.1 --directory /tmp/feed/archives
 | Hook | What it does |
 | --- | --- |
 | `ohmyshot-dev://debug/updates-start?feed=<url>` | The updater against that feed (default `http://127.0.0.1:19020/appcast.xml`); a version found always waits in the menu |
-| `debug/updates-check` | A look, as the daily one does, without skipping a recent one |
-| `debug/updates-schedule?on=1` | The daily background activity on (`on=0` off) |
+| `debug/updates-check` | A look, as the scheduled check does, without skipping a recent one |
+| `debug/updates-schedule?on=1` | The six-hour background activity on (`on=0` off) |
 | `debug/updates-state` | Logs the waiting version, the last look, and the menu's title |
 | `debug/updates-render` | Settings › General behind the wallpaper, as `updates-general.png` in the debug snapshots |
 | `debug/updates-stop` | No updater, as before |

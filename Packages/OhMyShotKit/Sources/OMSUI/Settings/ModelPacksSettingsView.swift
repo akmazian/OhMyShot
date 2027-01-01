@@ -15,9 +15,12 @@ struct ModelPacksRow: View {
     @State private var consenting: ModelPack?
     @State private var reading: ModelPack?
     @State private var removing: ModelPack?
+    #if DEBUG
+    @Environment(SettingsSearchTarget.self) private var debugTarget: SettingsSearchTarget?
+    #endif
 
     private var secondReadingActive: Bool {
-        guard case .installed = center.state(of: ModelPackCatalog.ppocrV6Small) else { return false }
+        guard center.availableVersion(of: ModelPackCatalog.ppocrV6Small) != nil else { return false }
         return settings.isModelPackEnabled(ModelPackCatalog.ppocrV6Small.id)
     }
 
@@ -39,6 +42,7 @@ struct ModelPacksRow: View {
                         ModelPackRow(
                             pack: pack,
                             state: center.state(of: pack),
+                            availableVersion: center.availableVersion(of: pack),
                             needsRepair: center.needsRepair(pack),
                             isEnabled: Binding(
                                 get: { settings.isModelPackEnabled(pack.id) },
@@ -73,10 +77,11 @@ struct ModelPacksRow: View {
         }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: .debugOpenModelPackConsent)) { note in
-            guard center.loadState == .loaded else { return }
+            guard let debugTarget, note.object as? SettingsSearchTarget === debugTarget, center.loadState == .loaded else { return }
             consenting = (note.userInfo?["id"] as? String).flatMap { id in center.packs.first { $0.id == id && center.state(of: $0) == .available } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .debugOpenModelPackLicense)) { note in
+            guard let debugTarget, note.object as? SettingsSearchTarget === debugTarget else { return }
             reading = (note.userInfo?["id"] as? String).flatMap { id in center.packs.first { $0.id == id } }
         }
         #endif
@@ -97,7 +102,7 @@ struct ModelPacksRow: View {
             if pack.id == ModelPackCatalog.ppFormulaNetPlusL.id {
                 Text("Its \(ModelPackRow.size(pack.size)) are deleted from this Mac. Capture Formula is unavailable until it’s downloaded again.", bundle: .module)
             } else if pack.id == ModelPackCatalog.paddleOCRVL.id {
-                Text("Its \(ModelPackRow.size(pack.size)) are deleted from this Mac. Tables and charts are read as plain text until it’s downloaded again.", bundle: .module)
+                Text("\(ModelPackRow.size(pack.size)) will be removed from this Mac. Enhanced table and chart recognition and the pack’s handwriting option will be unavailable. macOS may still recognize some tables.", bundle: .module)
             } else {
                 Text("Its \(ModelPackRow.size(pack.size)) are deleted from this Mac. Text is read without it until it’s downloaded again.", bundle: .module)
             }
@@ -118,6 +123,7 @@ struct ModelPacksRow: View {
 private struct ModelPackRow: View {
     let pack: ModelPack
     let state: ModelPackCenter.State
+    let availableVersion: String?
     let needsRepair: Bool
     @Binding var isEnabled: Bool
     let download: () -> Void
@@ -137,6 +143,37 @@ private struct ModelPackRow: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // The installed model and the update have different lifetimes. Keep the version and
+            // switch together, on their own line even with a long translated download action.
+            if let version = availableVersion, version != pack.version {
+                HStack(spacing: 8) {
+                    Text("Installed version \(version)", bundle: .module)
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    enableSwitch
+                }
+                Divider()
+            }
+            details
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var enableSwitch: some View {
+        Toggle(isOn: $isEnabled) {
+            Text("Enable \(pack.name)", bundle: .module)
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+        .labelsHidden()
+        .help(isEnabled ? Text("Enabled", bundle: .module) : Text("Disabled", bundle: .module))
+    }
+
+    private var details: some View {
         HStack(spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 15))
@@ -178,7 +215,8 @@ private struct ModelPackRow: View {
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let reason {
                         Text(verbatim: reason)
                             .font(.caption)
@@ -192,9 +230,6 @@ private struct ModelPackRow: View {
             Spacer(minLength: 8)
             actions
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder private var actions: some View {
@@ -234,13 +269,7 @@ private struct ModelPackRow: View {
                 }
             }
         case .installed:
-            Toggle(isOn: $isEnabled) {
-                Text("Enable \(pack.name)", bundle: .module)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .labelsHidden()
-            .help(isEnabled ? Text("Enabled", bundle: .module) : Text("Disabled", bundle: .module))
+            enableSwitch
             SettingsMoreMenu {
                 Button(action: readLicense) { Text("License…", bundle: .module) }
                 Divider()
@@ -300,12 +329,10 @@ struct ModelPackMirrorRow: View {
         )
     }
 
-    enum Preset: String, CaseIterable, Identifiable {
+    enum Preset: Hashable {
         case defaultHost
         case hfMirror
         case custom
-
-        var id: String { rawValue }
 
         static func matching(_ raw: String) -> Preset {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -462,7 +489,7 @@ private struct ModelPackConsent: View {
                 }
             }
             .font(.callout)
-            Text("Checked before it’s used and kept on this Mac; nothing you capture is sent. Remove it any time in Settings › Text.", bundle: .module)
+            Text("Checked before it’s used and kept on this Mac; nothing you capture is sent. Remove it any time in Settings › Text & Translation.", bundle: .module)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -535,11 +562,24 @@ private struct ModelPackLicense: View {
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             LicenseWell(license: license, height: 260, retry: nil)
-            HStack {
-                Spacer()
-                Button(action: done) { Text("Done", bundle: .module) }
-                    .keyboardShortcut(.defaultAction)
-            }
+            SettingsDocumentFooter(done: done)
+        }
+        .padding(20)
+        .frame(width: 440)
+        .task {
+            if let text = await center.installedLicense(of: pack) { license = .success(text) } else { license = .failure(Missing()) }
+        }
+    }
+}
+
+struct SettingsDocumentFooter: View {
+    let done: () -> Void
+
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(action: done) { Text("Done", bundle: .module) }
+                .keyboardShortcut(.defaultAction)
         }
         .background {
             Button(action: done) { EmptyView() }
@@ -547,11 +587,6 @@ private struct ModelPackLicense: View {
                 .frame(width: 0, height: 0)
                 .opacity(0)
                 .accessibilityHidden(true)
-        }
-        .padding(20)
-        .frame(width: 440)
-        .task {
-            if let text = await center.installedLicense(of: pack) { license = .success(text) } else { license = .failure(Missing()) }
         }
     }
 }
@@ -626,7 +661,6 @@ public extension Notification.Name {
     static let debugOpenModelPackConsent = Notification.Name("OhMyShotDebugOpenModelPackConsent")
     /// Opens the installed pack's license sheet, as License… in its menu does.
     static let debugOpenModelPackLicense = Notification.Name("OhMyShotDebugOpenModelPackLicense")
-    /// Asks to turn cloud reading off, as choosing Off with a key saved does, so its confirmation shows.
     static let debugOpenCloudSwitch = Notification.Name("OhMyShotDebugOpenCloudSwitch")
 }
 #endif
